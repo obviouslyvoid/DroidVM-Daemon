@@ -1305,7 +1305,10 @@ std::shared_ptr<config::DiskFileLeases::Lease> VmRuntime::private_disk_lease() c
 }
 void VmRuntime::kill_process() {
     std::lock_guard lock(state_mutex_);
-    if (process_) process_->signal(SIGKILL);
+    // Under Exynos pKVM (/sys/module/sgpu), SIGKILL on a live crosvm process can
+    // trigger a spinlock hard lockup and hardware watchdog reset; use SIGTERM.
+    const bool pkvm_sgpu = !qemu_ && access("/sys/module/sgpu", F_OK) == 0;
+    if (process_) process_->signal(pkvm_sgpu ? SIGTERM : SIGKILL);
 }
 // QemuBackendInstance.sendQMP: greeting, qmp_capabilities, one command.
 int VmRuntime::send_qmp(const std::string& command) {
@@ -1619,7 +1622,8 @@ void VmRuntime::shutdown(std::chrono::milliseconds timeout) {
     stop();
     std::unique_lock lock(state_mutex_);
     if (idle_.wait_for(lock, timeout, [&] { return state_ == State::stopped && !worker_; })) return;
-    if (process_) process_->signal(SIGKILL);
+    const bool pkvm_sgpu = !qemu_ && access("/sys/module/sgpu", F_OK) == 0;
+    if (process_) process_->signal(pkvm_sgpu ? SIGTERM : SIGKILL);
     idle_.wait_for(lock, std::chrono::seconds(10), [&] { return state_ == State::stopped && !worker_; });
 }
 }

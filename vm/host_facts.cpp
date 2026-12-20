@@ -187,7 +187,9 @@ HostFacts probe_host(const HostProbe& probe) {
     host.strace_in_path = find_in_path("strace");
     host.optimize_sdcard = probe.optimize_sdcard;
     host.has_kgsl = devices.kgsl;
+    host.has_sgpu = devices.sgpu;
     host.turnip_exists = devices.turnip.value_or(false);
+    host.radv_xclipse_exists = devices.radv_xclipse.value_or(false);
     host.system_vulkan_hal = devices.system_vulkan_hal;
     host.qemu_ramfb_rom_exists = exists(data_dir + "/usr/share/qemu/vgabios-ramfb.bin");
     host.viosnd_dump_exists = exists("/data/local/tmp/viosnd_dump");

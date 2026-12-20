@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host_devices.h"
 #include <filesystem>
+#include <fstream>
 
 namespace droidvm::vm {
 namespace {
@@ -21,6 +22,23 @@ HostDeviceFacts probe_host_devices(const std::string& data_directory, const std:
     result.geniezone = present(fs::path(device_root) / "gzvm");
     result.kgsl = present(fs::path(device_root) / "kgsl-3d0");
     result.turnip = present(fs::path(data_directory) / "usr/lib/libvulkan_freedreno.so", true);
+    result.radv_xclipse = present(fs::path(data_directory) / "usr/lib/vulkan.radeon.so", true);
+    bool has_sgpu = present(fs::path("/sys/module/sgpu")).value_or(false);
+    if (!has_sgpu) {
+        std::error_code drm_err;
+        for (int idx = 0; idx < 4 && !has_sgpu; ++idx) {
+            const auto uevent = fs::path("/sys/class/drm") / ("card" + std::to_string(idx)) / "device/uevent";
+            std::ifstream in(uevent);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line == "DRIVER=sgpu") {
+                    has_sgpu = true;
+                    break;
+                }
+            }
+        }
+    }
+    result.sgpu = has_sgpu;
     std::error_code error;
     fs::directory_iterator cursor(hal_root, error), end;
     if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory) {

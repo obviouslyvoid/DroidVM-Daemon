@@ -6,6 +6,7 @@
 namespace droidvm::vm {
 struct HostDeviceFacts {
     std::optional<bool> kvm, gunyah, geniezone, kgsl, turnip, system_vulkan;
+    std::optional<bool> sgpu, radv_xclipse;
     std::optional<std::string> system_vulkan_hal;
 };
 // Metadata observation only; presence is not a successful driver/device test.

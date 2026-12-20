@@ -14,9 +14,9 @@
 namespace droidvm::vm {
 namespace {
 using namespace command;
-const Names gpu_apis{"NONE", "VULKAN", "EGL", "OPENGLES", "ANGLE", "VULKAN_SYSTEM", "VULKAN_TURNIP", "VULKAN_PANVK", "DRM2KGSL"};
+const Names gpu_apis{"NONE", "VULKAN", "EGL", "OPENGLES", "ANGLE", "VULKAN_SYSTEM", "VULKAN_TURNIP", "VULKAN_PANVK", "DRM2KGSL", "VULKAN_RADV_XCLIPSE", "VULKAN_CUSTOM"};
 const Names gpu_modes{"NONE", "OPENGL", "VULKAN", "NATIVE"};
-const Names blit_providers{"TURNIP", "PANVK", "SYSTEM", "OFF"};
+const Names blit_providers{"TURNIP", "PANVK", "SYSTEM", "OFF", "RADV_XCLIPSE", "CUSTOM"};
 const Names lend_modes{"DISABLED", "SINGLE", "CHUNKED"};
 const Names sound_modes{"SPEAKER", "MICROPHONE"};
 const Names sound_buffers{"LOW", "NORMAL", "SAFE"};
@@ -376,7 +376,8 @@ std::string gpu_mode(const Json::Value& item) {
     if (mode != "NONE") return mode;
     const auto api = java_enum(item, "gpu_api", "NONE", gpu_apis);
     if (api == "EGL" || api == "OPENGLES" || api == "ANGLE") return "OPENGL";
-    if (api == "VULKAN" || api == "VULKAN_SYSTEM" || api == "VULKAN_TURNIP" || api == "VULKAN_PANVK") return "VULKAN";
+    if (api == "VULKAN" || api == "VULKAN_SYSTEM" || api == "VULKAN_TURNIP" || api == "VULKAN_PANVK" ||
+        api == "VULKAN_RADV_XCLIPSE" || api == "VULKAN_CUSTOM") return "VULKAN";
     if (api == "DRM2KGSL") return "NATIVE";
     return "NONE";
 }
@@ -454,6 +455,10 @@ struct Builder {
     // a guest's GL has to stay with virgl; and XHEE maps a guest's memory once, when it starts,
     // so venus' transport buffers have to come from a pool that is part of that memory.
     bool xring_o1() const { return host.soc_name && *host.soc_name == "O1"; }
+    // Samsung Exynos / Xclipse (sgpu): importing udmabuf into sgpu triggers a kernel kCFI panic,
+    // and pKVM forbids dynamic memslot removal. Venus runs over a static PCI BAR memfd backed by
+    // VK_EXT_external_memory_host (AMDGPU_GEM_USERPTR) with udmabuf=false.
+    bool xclipse() const { return host.has_sgpu.has_value() && *host.has_sgpu; }
     // VirtioTransport.fromItem: how the guest finds its virtio devices. A
     // config without the key is a PCI VM, what crosvm does with no flag.
     bool mmio() const { return java_enum(item, "virtio_transport", "PCI", virtio_transports) == "MMIO"; }
@@ -669,7 +674,7 @@ struct Builder {
             if (gfxstream) {
                 arg += ",vulkan=true,gles=true";
                 arg += ",pci-bar-size=" + bar;
-                const bool udmabuf = boolean(item, "gpu_udmabuf", true);
+                const bool udmabuf = !xclipse() && boolean(item, "gpu_udmabuf", true);
                 if (!udmabuf && boolean(item, "gpu_dynamic_vram", false)) {
                     arg += ",vram-limit=" + decimal(integer(item, "gpu_vram_quota_mb", 2048));
                     arg += ",vram-folio-threshold-kb=" + decimal(integer(item, "gpu_vram_folio_threshold_kb", 1024));
@@ -677,11 +682,20 @@ struct Builder {
                 }
                 if (gunyah) arg += ",gunyah-pvm=true";
                 if (udmabuf) arg += ",udmabuf=true";
+                else if (xclipse()) arg += ",udmabuf=false";
             } else if (gpu_mode(item) == "NATIVE") {
                 arg += ",context-types=drm,vulkan=false,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
             } else if (gpu_mode(item) == "VULKAN") {
-                arg += std::string(",context-types=") + (xring_o1() ? "virgl2:venus" : "venus") +
-                    ",vulkan=true,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
+                if (xclipse()) {
+                    // Static PCI BAR memfd size: power-of-two MiB clamped to [128 MiB, 1 GiB].
+                    const int64_t req_mb = std::clamp<int64_t>(integer(item, "gpu_venus_pool_mb", 512), 128, 1024);
+                    const uint64_t bar_bytes = std::bit_ceil(static_cast<uint64_t>(req_mb)) * 1024ULL * 1024ULL;
+                    arg += ",context-types=venus,vulkan=true,egl=true,gles=true,udmabuf=false,pci-bar-size=" +
+                        decimal(static_cast<int64_t>(bar_bytes));
+                } else {
+                    arg += std::string(",context-types=") + (xring_o1() ? "virgl2:venus" : "venus") +
+                        ",vulkan=true,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
+                }
             } else {
                 arg += ",vulkan=" + java_bool(api == "VULKAN");
                 if (api == "EGL") arg += ",egl=true";
@@ -1351,7 +1365,10 @@ struct Builder {
         auto& env = launch.env;
         process_environment(item, host, env);
         const auto turnip = path_join(data_dir, "usr", "lib", "libvulkan_freedreno.so");
-        const bool non_adreno = xring_o1() || (host.has_kgsl.has_value() && !*host.has_kgsl);
+        const auto radv_xclipse = path_join(data_dir, "usr", "lib", "vulkan.radeon.so");
+        const auto custom_vk = trim(string(item, "gpu_custom_vulkan_path", ""));
+        const bool is_xclipse = xclipse();
+        const bool non_adreno = xring_o1() || is_xclipse || (host.has_kgsl.has_value() && !*host.has_kgsl);
         // applyGfxstreamEnv
         if (has_gpu_device(item)) {
             const auto backend = java_enum(item, "gpu_backend", "NONE", gpu_backends);
@@ -1360,27 +1377,44 @@ struct Builder {
             if (gfxstream || venus) {
                 if (gfxstream) env.emplace_back("GFXSTREAM_DEVICE_LOCAL_MEMORY_TYPE", "1");
                 const auto api = java_enum(item, "gpu_api", "NONE", gpu_apis);
-                if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !non_adreno)
+                if (api == "VULKAN_CUSTOM" && !custom_vk.empty()) {
+                    env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", custom_vk);
+                } else if (api == "VULKAN_RADV_XCLIPSE" && host.radv_xclipse_exists) {
+                    env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", radv_xclipse);
+                } else if (is_xclipse) {
+                    // Default to bundled RADV-Xclipse unless System Vulkan was explicitly chosen.
+                    if (api != "VULKAN_SYSTEM" && host.radv_xclipse_exists)
+                        env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", radv_xclipse);
+                } else if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !non_adreno) {
                     env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", turnip);
-                launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
+                }
+                if (is_xclipse) {
+                    env.emplace_back("CROSVM_PKVM_STATIC_BAR", "1");
+                    env.emplace_back("VKR_DISABLE_UDMABUF", "1");
+                } else {
+                    launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
+                }
             }
         }
         // virtio-media imports guest-owned buffers out of media_guest through
         // udmabuf as well, whole, on a VM that may have no renderer at all.
-        if (!launch.udmabuf_limit_mb && vpu_plan(item, host).enabled)
+        if (!launch.udmabuf_limit_mb && !is_xclipse && vpu_plan(item, host).enabled)
             launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
         // applyDisplayBlitEnv
         if (has_gpu_blit_binding(item)) {
             auto provider = java_enum(item, "display_blit_provider", "TURNIP", blit_providers);
-            // "TURNIP" is also what a VM with no stored choice reads as, and turnip is Mesa's
-            // Adreno driver: on non-Adreno GPUs (e.g. Mali on O1 or MediaTek) it cannot open
-            // the device, so handing it to crosvm as the blit's ICD buys a failed dlopen
-            // instead of a GPU copy. Read it as the SoC's own Vulkan, which is the rule the
-            // render ICD above already follows -- and when there is no system HAL either, the
-            // branch below leaves the variable unset and crosvm falls back on its own.
-            if (provider == "TURNIP" && non_adreno) provider = "SYSTEM";
+            if (provider == "TURNIP" && is_xclipse)
+                provider = host.radv_xclipse_exists ? "RADV_XCLIPSE" : "SYSTEM";
+            else if (provider == "TURNIP" && non_adreno)
+                provider = "SYSTEM";
             if (provider == "TURNIP") {
                 if (host.turnip_exists) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", turnip);
+            } else if (provider == "RADV_XCLIPSE") {
+                if (host.radv_xclipse_exists) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", radv_xclipse);
+                else if (host.system_vulkan_hal) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", "libvulkan.so");
+            } else if (provider == "CUSTOM") {
+                if (!custom_vk.empty()) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", custom_vk);
+                else if (host.system_vulkan_hal) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", "libvulkan.so");
             } else if (provider == "SYSTEM") {
                 // Android's linker namespace blocks direct dlopen of /vendor/lib64/hw/vulkan.*.so
                 // from the system namespace; libvulkan.so bridges into the vendor HAL via sphal,

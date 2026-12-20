@@ -56,7 +56,9 @@ struct HostFacts {
     std::optional<std::string> strace_in_path; // FileUtils.findExecute("strace", null)
     bool optimize_sdcard = true; // context.appConfig.optBoolean(KEY_OPTIMIZE_SDCARD, true)
     std::optional<bool> has_kgsl; // /dev/kgsl-3d0 probe; nullopt preserves legacy unit-test fixtures
+    std::optional<bool> has_sgpu; // /sys/module/sgpu or DRM DRIVER=sgpu (Samsung Xclipse)
     bool turnip_exists = false; // new File(DATA_DIR/usr/lib/libvulkan_freedreno.so).exists()
+    bool radv_xclipse_exists = false; // new File(DATA_DIR/usr/lib/vulkan.radeon.so).exists()
     std::optional<std::string> system_vulkan_hal; // resolveSystemVulkanHal()
     bool qemu_ramfb_rom_exists = true; // usr/share/qemu/vgabios-ramfb.bin; true default preserves pure fixtures
     int64_t qemu_firmware_size = 0; // stat(edk2-qemu.fd) for 64 MiB pflash0 check
