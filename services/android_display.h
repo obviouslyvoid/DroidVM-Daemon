@@ -43,6 +43,11 @@ struct AndroidDisplayPlan {
     bool zygote_running = true;
     bool stop_zygote = false;
     bool watchdog_required = true;
+    std::string watchdog_kind; // "", "hangdetect", "softdog"
+    std::string composer_service = "vendor.qti.hardware.display.composer";
+    bool pkvm_safe_stop = false; // use SIGTERM (never SIGKILL) for watched VM under pKVM
+    int vol_combo_seconds = 5; // Vol+ + Vol- hold duration to restore Android (0 = disabled)
+    int thermal_limit_deci_c = 500; // battery temp limit in tenths of C (500 = 50.0 C, 0 = disabled)
     std::string rescue_adapter;
     std::vector<std::string> network_services; // running init dependencies, in start order
     bool network_default = false, network_validated = false;

@@ -3,6 +3,7 @@
 #include "common/wire.h"
 #include "hugepage_processes.h"
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
@@ -26,6 +27,9 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/input.h>
+#endif
 #ifdef __ANDROID__
 #include "runtime/child.h"
 #include <sys/system_properties.h>
@@ -45,13 +49,25 @@
 namespace droidvm {
 namespace {
 using namespace std::chrono_literals;
-constexpr const char* composer = "vendor.qti.hardware.display.composer";
+constexpr const char* default_composer = "vendor.qti.hardware.display.composer";
+constexpr const char* composer_candidates[] = {
+    "vendor.hwcomposer-3",
+    "vendor.qti.hardware.display.composer",
+    "vendor.hwcomposer-2-4",
+    "vendor.hwcomposer-2-3",
+    "vendor.hwcomposer-2-2",
+    "vendor.hwcomposer-2-1"
+};
 constexpr const char* surfaceflinger = "surfaceflinger";
 constexpr const char* system_suspend = "system_suspend";
 constexpr const char* wake_lock_name = "droidvm_android_display";
-constexpr const char* brightness_path = "/sys/class/backlight/panel0-backlight/brightness";
+constexpr const char* brightness_paths[] = {
+    "/sys/class/backlight/panel0-backlight/brightness",
+    "/sys/class/backlight/panel/brightness"
+};
 constexpr const char* stability_keys[] = {"scout", "nativehang", "nativehangII", "qcom_hang_task"};
 constexpr const char* network_dependencies[] = {"netd", "wificond", "vendor.ipacm"};
+constexpr const char* extra_framework_services[] = {"audioserver", "cameraserver", "media"};
 constexpr unsigned watchdog_kick_seconds = 120;
 constexpr int auto_restore_min = 60, auto_restore_max = 86400, auto_restore_default = 1800;
 constexpr auto restore_wait = 180s;
@@ -87,10 +103,20 @@ void signal_server(const AndroidDisplayIo& io, const AndroidDisplayPlan& plan, i
     if (io.start_ticks(plan.server_pid).value_or("") != plan.server_start) throw std::runtime_error("system_server identity changed");
     io.signal(plan.server_pid, number);
 }
+std::string detect_composer(const AndroidDisplayIo& io) {
+    for (const char* name : composer_candidates) {
+        const auto state = io.property(svc(name));
+        if (!state.empty()) return name;
+    }
+    return default_composer;
+}
 std::optional<int> panel_brightness(const AndroidDisplayIo& io) {
-    const auto text = io.read(brightness_path);
-    if (!text) return std::nullopt;
-    try { return std::stoi(trim(*text)); } catch (...) { return std::nullopt; }
+    for (const char* path : brightness_paths) {
+        const auto text = io.read(path);
+        if (!text) continue;
+        try { return std::stoi(trim(*text)); } catch (...) {}
+    }
+    return std::nullopt;
 }
 std::optional<std::string> operstate(const AndroidDisplayIo& io, const std::string& interface) {
     if (interface.empty()) return std::nullopt;
@@ -157,6 +183,11 @@ Json::Value AndroidDisplayPlan::json() const {
     out["suspend_running"] = suspend_running; out["secondary_running"] = secondary_running;
     out["zygote_running"] = zygote_running; out["stop_zygote"] = stop_zygote;
     out["watchdog_required"] = watchdog_required;
+    out["watchdog_kind"] = watchdog_kind;
+    out["composer_service"] = composer_service;
+    out["pkvm_safe_stop"] = pkvm_safe_stop;
+    out["vol_combo_seconds"] = vol_combo_seconds;
+    out["thermal_limit_deci_c"] = thermal_limit_deci_c;
     out["rescue_adapter"] = rescue_adapter;
     out["network_services"] = Json::Value(Json::arrayValue);
     for (const auto& name : network_services) out["network_services"].append(name);
@@ -177,6 +208,12 @@ AndroidDisplayPlan AndroidDisplayPlan::parse(const Json::Value& value) {
     plan.suspend_running = value["suspend_running"].asBool(); plan.secondary_running = value["secondary_running"].asBool();
     plan.zygote_running = value.get("zygote_running", true).asBool(); plan.stop_zygote = value.get("stop_zygote", false).asBool();
     plan.watchdog_required = value.get("watchdog_required", true).asBool();
+    plan.watchdog_kind = value.get("watchdog_kind", "").asString();
+    plan.composer_service = value.get("composer_service", default_composer).asString();
+    if (plan.composer_service.empty()) plan.composer_service = default_composer;
+    plan.pkvm_safe_stop = value.get("pkvm_safe_stop", false).asBool();
+    plan.vol_combo_seconds = value.get("vol_combo_seconds", 5).asInt();
+    plan.thermal_limit_deci_c = value.get("thermal_limit_deci_c", 500).asInt();
     plan.rescue_adapter = value.get("rescue_adapter", "").asString();
     for (const auto& name : value["network_services"]) {
         if (!name.isString() || std::find(std::begin(network_dependencies), std::end(network_dependencies), name.asString()) == std::end(network_dependencies))
@@ -235,12 +272,29 @@ void android_display_restore(const AndroidDisplayIo& io, const AndroidDisplayPla
     // Reset netd's old network IDs before the new ConnectivityService starts.
     // Never ctl.restart netd: its onrestart would restart zygote in turn.
     if (framework_exited) {
+#ifdef __ANDROID__
+        if (plan.stop_zygote) {
+            attempt("abort fuse", [&] {
+                ChildOptions options; options.argv = {"/system/bin/vdc", "volume", "abort_fuse"};
+                Child child(options);
+                (void)child.communicate({}, 10s, 4096);
+            });
+            for (const char* name : extra_framework_services) {
+                if (!io.property(svc(name)).empty()) {
+                    attempt((std::string("restart ") + name).c_str(), [&] {
+                        io.set_property("ctl.restart", name);
+                    });
+                }
+            }
+        }
+#endif
         for (auto it = plan.network_services.rbegin(); it != plan.network_services.rend(); ++it)
             attempt(("stop " + *it).c_str(), [&] { service(io, *it, false); });
         for (const auto& name : plan.network_services)
             attempt(("start " + name).c_str(), [&] { service(io, name, true); });
     }
-    attempt("start composer", [&] { service(io, composer, true); });
+    const std::string active_composer = plan.composer_service.empty() ? default_composer : plan.composer_service;
+    attempt("start composer", [&] { service(io, active_composer, true); });
     attempt("start surfaceflinger", [&] { service(io, surfaceflinger, true); });
     if (plan.zygote_running) attempt("start zygote", [&] {
         // Never alter boot accounting while the old framework may still write it.
@@ -262,16 +316,16 @@ void android_display_restore(const AndroidDisplayIo& io, const AndroidDisplayPla
     // still fail the receipt; they must not skip recovery/readiness work.
     attempt("verify framework", [&] {
         const auto sf_pid = io.property("init.svc_debug_pid." + std::string(surfaceflinger));
-        const auto composer_pid = io.property("init.svc_debug_pid." + std::string(composer));
+        const auto composer_pid = io.property("init.svc_debug_pid." + active_composer);
         if (sf_pid.empty() || composer_pid.empty()) throw std::runtime_error("missing restored service PID");
         const auto deadline = io.wall_ms() + 90000;
         std::optional<std::tuple<int, std::string, uint64_t>> stable;
         bool network_ready = false;
         for (;;) {
             if (watchdog) watchdog->kick(watchdog_kick_seconds);
-            if (io.property(svc(surfaceflinger)) != "running" || io.property(svc(composer)) != "running" ||
+            if (io.property(svc(surfaceflinger)) != "running" || io.property(svc(active_composer)) != "running" ||
                 io.property("init.svc_debug_pid." + std::string(surfaceflinger)) != sf_pid ||
-                io.property("init.svc_debug_pid." + std::string(composer)) != composer_pid)
+                io.property("init.svc_debug_pid." + active_composer) != composer_pid)
                 throw std::runtime_error("Android display service died during restoration");
             std::optional<std::pair<int, std::string>> server;
             for (const int pid : io.processes("system_server"))
@@ -390,7 +444,7 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
         out["watchdog"]["reason"] = watchdog.reason.empty() ? Json::Value() : Json::Value(watchdog.reason);
         out["watchdog"]["kick"] = watchdog.required ? watchdog_kick : "not-required";
         out["services"]["surfaceflinger"] = io.property(svc(surfaceflinger));
-        out["services"]["composer"] = io.property(svc(composer));
+        out["services"]["composer"] = io.property(svc(detect_composer(io)));
         return out;
     }
     void set_progress(const std::string& text) { std::lock_guard lock(mutex); progress = text; }
@@ -427,8 +481,9 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
             require(io.android, ErrorCode::unavailable, "Android display takeover is not available on this host");
             require(phase == Phase::idle, ErrorCode::conflict, "Android display is already stopped or being restored");
             join_reader_locked();
+            const std::string active_composer = detect_composer(io);
             require(io.property(svc(surfaceflinger)) == "running", ErrorCode::unavailable, "SurfaceFlinger is not running");
-            require(io.property(svc(composer)) == "running", ErrorCode::unavailable, "display composer is not running");
+            require(io.property(svc(active_composer)) == "running", ErrorCode::unavailable, "display composer (" + active_composer + ") is not running");
             const auto servers = io.processes("system_server");
             require(servers.size() == 1, ErrorCode::unavailable, "expected exactly one system_server");
             require(!io.stopped(servers[0]), ErrorCode::unavailable, "system_server is already frozen");
@@ -437,6 +492,13 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
             const auto watchdog = watchdog_status();
             require(watchdog.reason.empty(), ErrorCode::unavailable, "Android watchdog unavailable: " + watchdog.reason);
             plan.watchdog_required = watchdog.required;
+            plan.composer_service = active_composer;
+#ifndef _WIN32
+            plan.pkvm_safe_stop = (::access("/sys/module/sgpu", F_OK) == 0);
+            if (watchdog.required) {
+                plan.watchdog_kind = (::access("/dev/Monitor_Hang", F_OK) == 0) ? "hangdetect" : "softdog";
+            }
+#endif
             const auto rescue = io.rescue_status();
             require(rescue.reason.empty(), ErrorCode::unavailable, rescue.reason);
             plan.rescue_adapter = rescue.adapter;
@@ -453,13 +515,22 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
             for (const char* name : network_dependencies)
                 if (io.property(svc(name)) == "running") plan.network_services.emplace_back(name);
             const auto network = io.network_status();
-            require(network.has_value(), ErrorCode::unavailable, "Android default network status unavailable");
-            plan.network_default = network->default_present; plan.network_validated = network->validated;
+            if (network.has_value()) {
+                plan.network_default = network->default_present;
+                plan.network_validated = network->validated;
+            } else if (network_loss) {
+                require(false, ErrorCode::unavailable, "Android default network status unavailable");
+            }
             for (const char* name : stability_keys) plan.stability.emplace_back(stability_key(name), io.property(stability_key(name)));
             plan.network_interface = io.default_interface();
             if (plan.stop_zygote) {
-                plan.wifi = io.wifi_plan();
-                if (!plan.wifi.isNull()) plan.network_interface = plan.wifi["interface"].asString();
+                try {
+                    plan.wifi = io.wifi_plan();
+                    if (!plan.wifi.isNull()) plan.network_interface = plan.wifi["interface"].asString();
+                } catch (const std::exception&) {
+                    if (network_loss) throw;
+                    plan.wifi = Json::Value();
+                }
             }
             plan.auto_restore_seconds = auto_restore;
             plan.restore_on_network_loss = network_loss && !plan.network_interface.empty();
@@ -514,17 +585,31 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
             // Stopping SF makes init restart the HAL once; let that settle first.
             io.sleep(2s);
             set_progress("stop composer");
-            service(io, composer, false);
+            service(io, plan.composer_service, false);
             if (plan.stop_zygote) {
+                // Resume system_server before stopping zygote so it can exit promptly.
+                try { signal_server(io, plan, SIGCONT); } catch (...) {}
                 set_progress("stop zygote_secondary");
                 if (plan.secondary_running) service(io, "zygote_secondary", false);
                 set_progress("stop zygote");
                 service(io, "zygote", false);
                 const auto until = io.wall_ms() + 8000;
                 while (io.start_ticks(plan.server_pid).value_or("") == plan.server_start) {
-                    if (io.wall_ms() >= until) throw std::runtime_error("system_server did not exit after stopping zygote");
+                    if (io.wall_ms() >= until) {
+                        // Force-kill lingering system_server (never crosvm).
+                        try { signal_server(io, plan, SIGKILL); } catch (...) {}
+                        io.sleep(200ms);
+                        if (io.start_ticks(plan.server_pid).value_or("") == plan.server_start)
+                            throw std::runtime_error("system_server did not exit after stopping zygote");
+                        break;
+                    }
                     io.sleep(50ms);
                 }
+#ifndef _WIN32
+                sync();
+                try { io.write("/proc/sys/vm/drop_caches", "3\n"); } catch (...) {}
+#endif
+                handle->send("zygote-stopped");
                 if (!plan.wifi.isNull()) {
                     set_progress("connect independent Wi-Fi");
                     handle->send("start-wifi");
@@ -821,6 +906,159 @@ private:
     Fd device_;
     std::optional<unsigned> restore_seconds_;
 };
+std::vector<std::string> discover_softdog_nodes() {
+    std::vector<std::string> nodes;
+    for (const int pid : processes_by_comm("system_server")) {
+        const std::string fd_dir = "/proc/" + std::to_string(pid) + "/fd";
+        DIR* dir = opendir(fd_dir.c_str());
+        if (!dir) continue;
+        while (auto* entry = readdir(dir)) {
+            if (entry->d_name[0] == '.') continue;
+            char target[256] = {};
+            const auto link_path = fd_dir + "/" + entry->d_name;
+            const auto n = readlink(link_path.c_str(), target, sizeof(target) - 1);
+            if (n <= 0) continue;
+            std::string path(target, static_cast<size_t>(n));
+            if (path == "/dev/watchdog") continue;
+            if ((path.starts_with("/dev/watchdog") || path.starts_with("/dev/softdog")) &&
+                std::find(nodes.begin(), nodes.end(), path) == nodes.end()) {
+                nodes.push_back(std::move(path));
+            }
+        }
+        closedir(dir);
+    }
+    if (nodes.empty()) {
+        struct stat st{};
+        if (stat("/dev/watchdog1", &st) == 0 && S_ISCHR(st.st_mode)) nodes.push_back("/dev/watchdog1");
+    }
+    return nodes;
+}
+class SamsungSoftdog final : public AndroidWatchdog {
+public:
+    SamsungSoftdog() : nodes_(discover_softdog_nodes()) {
+        if (nodes_.empty()) throw std::runtime_error("no Samsung softdog node found");
+        feeder_ = std::thread([this] {
+            while (!stop_.load()) {
+                kick_once();
+                for (int i = 0; i < 20 && !stop_.load(); ++i) std::this_thread::sleep_for(100ms);
+            }
+            kick_once();
+        });
+    }
+    ~SamsungSoftdog() override {
+        stop_.store(true);
+        if (feeder_.joinable()) feeder_.join();
+    }
+    void kick(unsigned /*seconds*/) override { kick_once(); }
+    void restore() override {
+        // Keep feeding until the new system_server has re-opened SOFTDOG (EBUSY) or 30 s elapsed.
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (!processes_by_comm("system_server").empty() && all_busy()) break;
+            std::this_thread::sleep_for(1s);
+        }
+        stop_.store(true);
+        if (feeder_.joinable()) feeder_.join();
+    }
+private:
+    std::vector<std::string> nodes_;
+    std::atomic<bool> stop_{false};
+    std::thread feeder_;
+    void kick_once() {
+        for (const auto& path : nodes_) {
+            const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) continue; // EBUSY is expected while system_server holds the node
+            const char magic = 'V';
+            (void)!write(fd, &magic, 1);
+            ::close(fd);
+        }
+    }
+    bool all_busy() {
+        for (const auto& path : nodes_) {
+            const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd >= 0) {
+                const char magic = 'V';
+                (void)!write(fd, &magic, 1);
+                ::close(fd);
+                return false;
+            }
+            if (errno != EBUSY) return false;
+        }
+        return true;
+    }
+};
+void escape_cgroup() {
+    try { write_small("/sys/fs/cgroup/cgroup.procs", std::to_string(getpid()) + "\n"); } catch (...) {}
+    try { write_small("/proc/self/oom_score_adj", "-1000\n"); } catch (...) {}
+}
+std::vector<Fd> open_volume_key_inputs() {
+    std::vector<Fd> out;
+#ifdef __linux__
+    for (int idx = 0; idx < 32; ++idx) {
+        const auto name = read_small("/sys/class/input/event" + std::to_string(idx) + "/device/name");
+        if (!name) continue;
+        const auto trimmed = trim(*name);
+        if (trimmed != "gpio_keys_flex" && trimmed != "gpio-keys" && trimmed != "gpio_keys") continue;
+        const std::string dev = "/dev/input/event" + std::to_string(idx);
+        Fd fd(open(dev.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+        if (fd.get() >= 0) out.push_back(std::move(fd));
+    }
+#endif
+    return out;
+}
+std::optional<int> read_battery_temp_deci_c() {
+    const auto text = read_small("/sys/class/power_supply/battery/temp");
+    if (!text) return std::nullopt;
+    try { return std::stoi(trim(*text)); } catch (...) { return std::nullopt; }
+}
+void spawn_usb_guard() {
+#ifdef __ANDROID__
+    struct stat st{};
+    if (stat("/config/usb_gadget/g1/UDC", &st) != 0) return;
+    const pid_t child = fork();
+    if (child != 0) {
+        if (child > 0) { int s = 0; while (waitpid(child, &s, 0) < 0 && errno == EINTR) {} }
+        return;
+    }
+    const pid_t grandchild = fork();
+    if (grandchild != 0) _exit(0);
+    setsid();
+    escape_cgroup();
+    const int null_fd = open("/dev/null", O_RDWR);
+    if (null_fd >= 0) { dup2(null_fd, 0); dup2(null_fd, 1); dup2(null_fd, 2); if (null_fd > 2) ::close(null_fd); }
+    int elapsed = 0, bad = 0, step = 0;
+    while (elapsed < 600) {
+        const auto udc = trim(read_small("/config/usb_gadget/g1/UDC").value_or(""));
+        const auto cfg = property_get("sys.usb.config");
+        const auto state = property_get("sys.usb.state");
+        if (!udc.empty() && state == cfg) {
+            bad = 0;
+        } else {
+            bad += 2;
+            if (bad >= 20) {
+                ++step;
+                if (step % 2 == 1) {
+                    auto want = property_get("persist.sys.usb.config");
+                    if (want.empty()) want = cfg;
+                    try { property_set("sys.usb.config", "none"); } catch (...) {}
+                    std::this_thread::sleep_for(2s);
+                    if (!want.empty()) { try { property_set("sys.usb.config", want); } catch (...) {} }
+                } else {
+                    try { write_small("/sys/class/usb_notify/usb_control/usb_data_enabled", "0\n"); } catch (...) {}
+                    std::this_thread::sleep_for(3s);
+                    try { write_small("/sys/class/usb_notify/usb_control/usb_data_enabled", "1\n"); } catch (...) {}
+                }
+                bad = 0;
+                std::this_thread::sleep_for(8s);
+                elapsed += 10;
+            }
+        }
+        std::this_thread::sleep_for(2s);
+        elapsed += 2;
+    }
+    _exit(0);
+#endif
+}
 // Double-forked so the sentinel is reparented to init and survives this
 // daemon; the pipes are its only link. Nothing here ever kills it.
 class RealSentinel final : public AndroidSentinel {
@@ -924,15 +1162,22 @@ AndroidDisplayIo android_display_real_io(std::string executable, std::string loc
         return std::nullopt;
 #endif
     };
-    io.watchdog_status = [] {
-        return android_display_probe_watchdog([](const std::string& path) {
+    io.watchdog_status = []() -> AndroidWatchdogStatus {
+        const auto hd = android_display_probe_watchdog([](const std::string& path) {
             struct stat info{};
             if (lstat(path.c_str(), &info) == 0) return true;
             if (errno == ENOENT) return false;
             throw std::runtime_error("inspect " + path + ": " + std::strerror(errno));
         }, [] { return hangdetect_status(nullptr); });
+        if (hd.required) return hd;
+        if (!discover_softdog_nodes().empty()) return {true, {}};
+        return {false, {}};
     };
-    io.open_watchdog = [] { return std::make_unique<Hangdetect>(); };
+    io.open_watchdog = []() -> std::unique_ptr<AndroidWatchdog> {
+        struct stat info{};
+        if (lstat("/dev/Monitor_Hang", &info) == 0) return std::make_unique<Hangdetect>();
+        return std::make_unique<SamsungSoftdog>();
+    };
     io.rescue_status = []() -> AndroidRescueStatus {
 #ifdef __ANDROID__
         return android_rescue_probe([](const std::string& path) {
@@ -961,6 +1206,7 @@ AndroidDisplayIo android_display_real_io(std::string executable, std::string loc
 
 int android_display_sentinel_main() {
     signal(SIGPIPE, SIG_IGN);
+    escape_cgroup();
     auto say = [](const std::string& line) { const auto text = line + "\n"; (void)!write(1, text.data(), text.size()); };
     auto fail = [&](const std::string& message) { say("failed " + message); return 1; };
     std::string line;
@@ -989,31 +1235,80 @@ int android_display_sentinel_main() {
     }
     catch (const std::exception& error) { return fail(error.what()); }
     say("ready");
+    auto key_inputs = plan.vol_combo_seconds > 0 ? open_volume_key_inputs() : std::vector<Fd>{};
+    bool vol_up_down = false, vol_down_down = false;
+    std::optional<std::chrono::steady_clock::time_point> combo_since;
     Fd watched;
     std::string reason, input;
     const auto started = std::chrono::steady_clock::now();
+    auto last_tick = started;
     unsigned link_down = 0;
     bool wifi_started = false;
+    bool stop_loop_armed = false;
     while (reason.empty()) {
-        pollfd events[3] = {{daemon.get(), POLLIN, 0}, {0, POLLIN, 0}, {watched.get(), POLLIN, 0}};
-        const int count = poll(events, watched.get() >= 0 ? 3 : 2, 10000);
+        std::vector<pollfd> events;
+        events.push_back({daemon.get(), POLLIN, 0});
+        events.push_back({0, POLLIN, 0});
+        const int watched_idx = watched.get() >= 0 ? static_cast<int>(events.size()) : -1;
+        if (watched.get() >= 0) events.push_back({watched.get(), POLLIN, 0});
+        const size_t key_base = events.size();
+        for (const auto& kfd : key_inputs) events.push_back({kfd.get(), POLLIN, 0});
+        const int timeout_ms = combo_since ? 250 : 2000;
+        const int count = poll(events.data(), static_cast<nfds_t>(events.size()), timeout_ms);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) { reason = std::string("poll: ") + std::strerror(errno); break; }
-        if (count == 0) {
+#ifdef __linux__
+        for (size_t i = 0; i < key_inputs.size(); ++i) {
+            if (!(events[key_base + i].revents & POLLIN)) continue;
+            struct input_event ev{};
+            while (read(key_inputs[i].get(), &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
+                if (ev.type != EV_KEY) continue;
+                if (ev.code == KEY_VOLUMEUP) vol_up_down = (ev.value != 0);
+                else if (ev.code == KEY_VOLUMEDOWN) vol_down_down = (ev.value != 0);
+            }
+        }
+        if (plan.vol_combo_seconds > 0) {
+            if (vol_up_down && vol_down_down) {
+                if (!combo_since) combo_since = std::chrono::steady_clock::now();
+                else if (std::chrono::steady_clock::now() - *combo_since >= std::chrono::seconds(plan.vol_combo_seconds)) {
+                    reason = "volume-combo";
+                    break;
+                }
+            } else {
+                combo_since.reset();
+            }
+        }
+#endif
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_tick >= 2s) {
+            last_tick = now;
             try { if (watchdog) watchdog->kick(watchdog_kick_seconds); }
             catch (const std::exception& error) { reason = std::string("watchdog: ") + error.what(); break; }
+            if (plan.stop_zygote && stop_loop_armed) {
+                for (const char* s : {"zygote", "zygote_secondary"}) {
+                    if (io.property(svc(s)) == "running") {
+                        try { io.set_property("ctl.stop", s); } catch (...) {}
+                    }
+                }
+            }
+            if (plan.thermal_limit_deci_c > 0) {
+                if (const auto temp = read_battery_temp_deci_c(); temp && *temp >= plan.thermal_limit_deci_c) {
+                    reason = "battery-thermal-guard";
+                    break;
+                }
+            }
             try { if (wifi_started) wifi->check(); }
             catch (const std::exception& error) { reason = error.what(); break; }
-            if (plan.auto_restore_seconds > 0 && std::chrono::steady_clock::now() - started >= std::chrono::seconds(plan.auto_restore_seconds)) { reason = "auto-restore deadline"; break; }
+            if (plan.auto_restore_seconds > 0 && now - started >= std::chrono::seconds(plan.auto_restore_seconds)) { reason = "auto-restore deadline"; break; }
             if (plan.restore_on_network_loss) {
                 const auto state = operstate(io, plan.network_interface);
                 link_down = state && *state == "up" ? 0 : link_down + 1;
-                if (link_down >= 3) { reason = "network link lost"; break; }
+                if (link_down >= 15) { reason = "network link lost"; break; }
             }
-            continue;
         }
+        if (count == 0) continue;
         if (events[0].revents) { reason = "daemon exited"; break; }
-        if (watched.get() >= 0 && events[2].revents) { watched = Fd(); say("progress vm-exited"); }
+        if (watched_idx >= 0 && events[watched_idx].revents) { watched = Fd(); say("progress vm-exited"); }
         if (events[1].revents) {
             char chunk[256];
             const auto n = read(0, chunk, sizeof(chunk));
@@ -1023,6 +1318,7 @@ int android_display_sentinel_main() {
                 const auto command = input.substr(0, newline);
                 input.erase(0, newline + 1);
                 if (command == "restore") reason = "requested";
+                else if (command == "zygote-stopped") stop_loop_armed = true;
                 else if (command == "start-wifi") {
                     try {
                         if (!wifi || wifi_started) throw std::runtime_error("invalid Wi-Fi handoff request");
@@ -1042,16 +1338,28 @@ int android_display_sentinel_main() {
     say("progress " + reason);
     if (watched.get() >= 0) {
         // crosvm holds DRM master; the HAL cannot come back while it lives.
-        say("progress kill-vm");
-        syscall(SYS_pidfd_send_signal, watched.get(), SIGKILL, nullptr, 0);
+        // Under pKVM (Exynos), NEVER send SIGKILL to crosvm (causes spinlock hard lockup).
+        say("progress stop-vm");
+        syscall(SYS_pidfd_send_signal, watched.get(), SIGTERM, nullptr, 0);
         pollfd exit_event{watched.get(), POLLIN, 0};
-        while (poll(&exit_event, 1, 10000) < 0 && errno == EINTR) {}
+        const int wait_ms = plan.pkvm_safe_stop ? 25000 : 5000;
+        int waited = 0;
+        while (waited == 0) {
+            waited = poll(&exit_event, 1, wait_ms);
+            if (waited < 0 && errno == EINTR) waited = 0;
+        }
+        if (waited == 0 && !plan.pkvm_safe_stop) {
+            say("progress kill-vm");
+            syscall(SYS_pidfd_send_signal, watched.get(), SIGKILL, nullptr, 0);
+            while (poll(&exit_event, 1, 10000) < 0 && errno == EINTR) {}
+        }
         watched = Fd();
     }
     int status = 0;
     try { android_display_restore(io, plan, watchdog.get(), [&](const std::string& phase) { say("progress " + phase); }, wifi.get()); }
     catch (const std::exception& error) { say(std::string("failed ") + error.what()); status = 1; }
-    try { if (watchdog) watchdog->restore(); } catch (const std::exception& error) { if (status == 0) { say(std::string("failed hangdetect restore: ") + error.what()); status = 1; } }
+    if (plan.stop_zygote) spawn_usb_guard();
+    try { if (watchdog) watchdog->restore(); } catch (const std::exception& error) { if (status == 0) { say(std::string("failed watchdog restore: ") + error.what()); status = 1; } }
     if (status == 0) say("restored");
     return status;
 }

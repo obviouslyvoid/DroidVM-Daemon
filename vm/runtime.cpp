@@ -726,7 +726,9 @@ void VmRuntime::run() {
         { std::lock_guard lock(state_mutex_); panel_owned = static_cast<bool>(android_display_); }
         if (!panel_owned && config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) != "QEMU" && crosvm_kms_screen(config)) {
             if (!context_.android_display) throw std::runtime_error("Android display takeover is not available in this daemon");
-            auto lease = context_.android_display->acquire(id_, config::string(config, "name"));
+            const bool default_stop_zygote = (access("/sys/module/sgpu", F_OK) == 0);
+            const bool stop_zygote = config::boolean(config, "kms_stop_zygote", default_stop_zygote);
+            auto lease = context_.android_display->acquire(id_, config::string(config, "name"), stop_zygote);
             std::lock_guard lock(state_mutex_);
             android_display_ = std::move(lease);
         }

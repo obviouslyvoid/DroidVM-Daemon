@@ -34,6 +34,7 @@ AndroidRescueStatus android_rescue_probe(const std::function<bool(const std::str
     const std::function<std::string(const std::string&)>& sha256,
     const std::function<std::string(const std::string&)>& property) {
     try {
+        if (truth(property("persist.sys.disable_rescue"))) return {};
         const bool module = exists(rescue_module);
         const bool modern = !property(rescue_count).empty();
         const bool legacy = !property("sys.rescue_boot_count").empty();
