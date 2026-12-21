@@ -1597,7 +1597,7 @@ int android_display_sentinel_main() {
                     const auto bin_dir = watched_bin.substr(0, slash);
                     const auto usr_slash = bin_dir.rfind('/');
                     if (usr_slash != std::string::npos) {
-                        opts.env.emplace_back("LD_LIBRARY_PATH", bin_dir.substr(0, usr_slash) + "/lib");
+                        opts.environment = std::vector<std::string>{"LD_LIBRARY_PATH=" + bin_dir.substr(0, usr_slash) + "/lib"};
                     }
                 }
                 Child stop_cmd(opts);
