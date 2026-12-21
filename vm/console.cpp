@@ -38,7 +38,7 @@ void ConsoleLog::append(std::string_view data) {
     if (writer_.get() < 0) {
         // First write rewrites the copy from the whole buffer, as the legacy stream.
         Fd file(open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600));
-        if (file.get() < 0 || !write_all(file.get(), history_.contents()) || fchown(file.get(), owner_, owner_) != 0) {
+        if (file.get() < 0 || !write_all(file.get(), history_.contents()) || (geteuid() == 0 && fchown(file.get(), owner_, owner_) != 0)) {
             disable_save_ = true;
             return;
         }

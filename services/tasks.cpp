@@ -42,6 +42,7 @@ Json::Value task_summary(const TaskView& task) {
     value["unit"] = task.progress.unit;
     value["completed"] = std::to_string(task.progress.completed);
     if (task.progress.total) value["total"] = std::to_string(*task.progress.total);
+    if (task.progress.details.isObject() && !task.progress.details.empty()) value["details"] = task.progress.details;
     value["created_monotonic_ms"] = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(task.created.time_since_epoch()).count());
     if (task.finished) value["finished_monotonic_ms"] = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(task.finished->time_since_epoch()).count());
     value["result_available"] = task.result_available || task.state == TaskState::succeeded;

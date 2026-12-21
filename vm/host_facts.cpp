@@ -197,7 +197,8 @@ std::vector<std::string> host_key_devices(const std::string& directory) {
 }
 HostFacts probe_host(const HostProbe& probe) {
     HostFacts host;
-    const auto devices = probe_host_devices(data_dir);
+    const auto& root = probe.data_dir.empty() ? data_dir : probe.data_dir;
+    const auto devices = probe_host_devices(root);
     host.has_kvm = devices.kvm.value_or(false);
     host.has_gunyah = devices.gunyah.value_or(false);
     host.has_gzvm = devices.geniezone.value_or(false);
@@ -210,7 +211,7 @@ HostFacts probe_host(const HostProbe& probe) {
     struct stat fw{};
     host.qemu_firmware_size = !probe.firmware_path.empty() && stat(probe.firmware_path.c_str(), &fw) == 0 && S_ISREG(fw.st_mode) ? fw.st_size : 0;
     host.android_release = system_property("ro.build.version.release");
-    host.strace_prebuilt_exists = exists(data_dir + "/usr/bin/strace");
+    host.strace_prebuilt_exists = exists(root + "/usr/bin/strace");
     host.strace_in_path = find_in_path("strace");
     host.optimize_sdcard = probe.optimize_sdcard;
     host.has_kgsl = devices.kgsl;
@@ -218,7 +219,7 @@ HostFacts probe_host(const HostProbe& probe) {
     host.turnip_exists = devices.turnip.value_or(false);
     host.radv_xclipse_exists = devices.radv_xclipse.value_or(false);
     host.system_vulkan_hal = devices.system_vulkan_hal;
-    host.qemu_ramfb_rom_exists = exists(data_dir + "/usr/share/qemu/vgabios-ramfb.bin");
+    host.qemu_ramfb_rom_exists = exists(root + "/usr/share/qemu/vgabios-ramfb.bin");
     host.viosnd_dump_exists = exists("/data/local/tmp/viosnd_dump");
     // P1: the properties override the VM's own VpuConfig choice when set; an
     // absent property leaves the persisted per-VM vpu_* keys in charge.

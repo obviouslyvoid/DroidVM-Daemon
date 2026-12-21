@@ -20,7 +20,7 @@ VmLifecycleService::VmLifecycleService(VmConfigService& config, VmService& runti
             vm::HostFacts facts;
             facts.has_kvm = access("/dev/kvm", F_OK) == 0;
             facts.has_gunyah = access("/dev/gunyah", F_OK) == 0;
-            return config::java_enum(row, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "CROSVM" && vm::resolves_to_gunyah(row, facts);
+            return config::java_enum(row, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "CROSVM" && vm::resolves_to_gunyah(row, facts);
         },
         [&runtime](const CallContext& caller, const ConfiguredVmStart& request, const Json::Value& row) {
             return runtime.start_configured(caller, request.vm_id, row, request.overrides,

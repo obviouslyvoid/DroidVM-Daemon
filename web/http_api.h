@@ -134,6 +134,7 @@ struct ResourceCatalogs {
     WebServiceOperations android_display{};
     std::function<Json::Value(const CallContext&, const std::string&)> disk_compression{};
     bool disk_clone_directory = false;
+    BackgroundOperations windows_actions{};
 };
 
 // Reusable HTTP boundary: no socket ownership, threads, VM state or persistence.

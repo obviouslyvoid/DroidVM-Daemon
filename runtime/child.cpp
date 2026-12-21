@@ -42,7 +42,8 @@ Child::Child(const ChildOptions& options) : group_(options.new_process_group) {
     auto environment = options.environment ? strings(*options.environment) : std::vector<char*>{};
     droidvm_process_options spawn{argv.data(), options.environment ? environment.data() : nullptr,
         options.directory.empty() ? nullptr : options.directory.c_str(), options.preserve_fds.data(), options.preserve_fds.size(),
-        options.limits.data(), options.limits.size(), {options.stdio[0], options.stdio[1], options.stdio[2]}, group_};
+        options.limits.data(), options.limits.size(), {options.stdio[0], options.stdio[1], options.stdio[2]}, group_,
+        options.drop_to_shell ? 1 : 0};
     droidvm_process_result result{};
     struct Gate { const ChildOptions& options; std::exception_ptr error; } gate{options, {}};
     auto before_exec = [](pid_t pid, void* context) -> int {

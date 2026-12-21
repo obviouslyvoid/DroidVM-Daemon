@@ -603,6 +603,50 @@ int main() {
             const auto stopped = vm_snapshot(inventory, nullptr, lookup, current)["items"][0];
             require(stopped["ipAddresses"].isNull() && stopped["uptimeMs"].isNull());
         });
+        test("windows operations advertise capability and guard task admission", [] {
+            Fixture f; const auto login = f.login(); const auto session = parse(login.body);
+            size_t writes = 0, finds = 0;
+            ResourceCatalogs resources;
+            resources.windows_actions.submit = [&](const CallContext& caller, const Json::Value& input) {
+                require(caller.authenticated && caller.administrator);
+                require(input.size() == 2 && input["operation"]["action"] == "uup-updates");
+                ++writes; return Json::Value(Json::objectValue);
+            };
+            resources.windows_actions.find = [&](const CallContext&, const std::string& id) {
+                require(id == "win-req-1"); ++finds; return Json::Value(Json::objectValue);
+            };
+            HttpApi api{f.sessions, {{"127.0.0.1:8080", "http://127.0.0.1:8080"}},
+                [](const auto&) { return Json::Value(); }, {"fixture-epoch", {"fixture", "1"}},
+                {}, {}, {}, {}, false, {}, resources};
+            // Unbound API returns 501 and does not advertise windows.tools.v1
+            require(f.api.handle(f.authorized(login, "GET", "/api/v1/windows-operations/win-req-1")).status == 501);
+            const auto unbound_caps = parse(f.api.handle(f.authorized(login, "GET", "/api/v1/capabilities")).body);
+            for (const auto& capability : unbound_caps["server"]["capabilities"])
+                require(capability != "windows.tools.v1");
+            // Bound API advertises windows.tools.v1
+            const auto caps = parse(api.handle(f.authorized(login, "GET", "/api/v1/capabilities")).body);
+            bool found = false;
+            for (const auto& capability : caps["server"]["capabilities"]) found |= capability == "windows.tools.v1";
+            require(found);
+            // Auth, CSRF, and context checks
+            require(api.handle(f.request("GET", "/api/v1/windows-operations/win-req-1")).status == 401 && finds == 0);
+            auto req = f.authorized(login, "POST", "/api/v1/windows-operations");
+            req.headers.emplace_back("Content-Type", "application/json");
+            Json::Value body = parse(R"({"requestId":"win-req-1","operation":{"action":"uup-updates","architecture":"arm64"}})");
+            body["context"]["daemonEpoch"] = "fixture-epoch";
+            body["context"]["sessionId"] = session["id"];
+            Json::StreamWriterBuilder writer;
+            req.body = Json::writeString(writer, body);
+            require(api.handle(req).status == 403 && writes == 0);
+            req.headers.emplace_back("X-DroidVM-CSRF", session["csrfToken"].asString());
+            body["context"]["sessionId"] = "other";
+            req.body = Json::writeString(writer, body);
+            require(api.handle(req).status == 409 && writes == 0);
+            body["context"]["sessionId"] = session["id"];
+            req.body = Json::writeString(writer, body);
+            require(api.handle(req).status == 202 && writes == 1);
+            require(api.handle(f.authorized(login, "GET", "/api/v1/windows-operations/win-req-1")).status == 200 && finds == 1);
+        });
         std::cout << passed << " HTTP API contract groups passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
 }

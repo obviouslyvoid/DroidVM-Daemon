@@ -4,11 +4,16 @@
 #include <json/json.h>
 #include <cstdio>
 #include <ctime>
+#include <optional>
 #include <string>
 #include <stdexcept>
 #include <vector>
 
 namespace droidvm::network {
+struct NicAttachment {
+    std::string transport;   // "vhost-user" or "unix"; empty means kernel TAP
+    std::string socket_path; // absolute socket path for userspace transports
+};
 // Called serially on a worker for one network. start/recover return only after
 // the data path is ready; stop throws if any owned resource remains unresolved.
 class Backend {
@@ -29,6 +34,7 @@ public:
     // no TAP behind; per-forward failures are recorded, never thrown.
     virtual void attach(const Json::Value&, const std::string&) { throw std::runtime_error("VM attachment is not supported by this network"); }
     virtual void detach(const Json::Value&, const std::string&) {}
+    virtual std::optional<NicAttachment> attachment_info(const std::string&) const { return std::nullopt; }
     virtual Json::Value forward_failures() const { return Json::Value(Json::objectValue); }
     virtual Json::Value tool_log(const std::string&) const { return {}; }
     // Actual helper leases, never configured reservations. Worker-only I/O;

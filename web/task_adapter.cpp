@@ -13,6 +13,7 @@
 #include "host_preferences.h"
 #include "usb_acm.h"
 #include "android_display.h"
+#include "windows_operations.h"
 #include "common/wire.h"
 
 namespace droidvm::web {
@@ -77,6 +78,10 @@ Json::Value task_view(const TaskView& task) {
     if (task.kind == "android_display" && task_terminal(task.state)) {
         auto projected = project_android_display_result(task.result, task.state == TaskState::cancelled);
         if (!projected.isNull()) result["androidDisplayResult"] = std::move(projected);
+    }
+    if (task.kind == "windows_operation" && task.state == TaskState::succeeded) {
+        auto projected = project_windows_result(task.result);
+        if (!projected.isNull()) result["windowsResult"] = std::move(projected);
     }
     if (task.kind == "host_preferences" && task_terminal(task.state)) {
         auto projected = project_host_preference_result(task.result, task.state == TaskState::cancelled);

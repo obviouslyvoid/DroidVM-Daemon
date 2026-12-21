@@ -48,6 +48,7 @@ public:
     // already sanitized and validated against this network's config.
     void attach_nic(const CallContext& caller, const std::string& id, const Json::Value& nic, const std::string& tap);
     void detach_nic(const CallContext& caller, const std::string& id, const Json::Value& nic, const std::string& tap);
+    std::optional<network::NicAttachment> nic_attachment(const CallContext& caller, const std::string& id, const std::string& tap);
     Json::Value forward_failures(const CallContext& caller, const std::string& id);
     // InfoHandler's RUNNING-only lists and appendInfo; empty when busy or not running.
     Json::Value live(const CallContext& caller, const std::string& id);

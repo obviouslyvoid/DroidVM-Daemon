@@ -33,6 +33,8 @@
 #include "pkg/disk_operation.h"
 #include "pkg/disk_inspection.h"
 #include "web/disk_operations.h"
+#include "web/windows_operations.h"
+#include "pkg/windows_operation.h"
 #include "web/agent_operations.h"
 #include "agent/rescue_sessions.h"
 #include "web/network_configuration.h"
@@ -414,48 +416,55 @@ int main(int argc, char** argv) {
             log->write("INFO", "starting pid=" + std::to_string(getpid()));
         }
         try {
+            const bool is_root = geteuid() == 0;
             droidvm::network::SwitchRuntime switch_runtime(instance->directory_fd(), layout ? layout->owner() : getuid());
             const auto recovery_failures = switch_runtime.recover_all();
             if (!recovery_failures.empty())
                 throw std::runtime_error("Network runtime recovery incomplete: " + droidvm::wire::stringify(recovery_failures));
-            // Helpers are gone: finish their PD rule/route/sysctl cleanup.
-            droidvm::network::PdOwnership pd_ownership(instance->directory_fd(), layout ? layout->owner() : getuid());
-            const auto pd_failures = pd_ownership.recover_all();
-            if (!pd_failures.empty())
-                throw std::runtime_error("Network PD recovery incomplete: " + droidvm::wire::stringify(pd_failures));
-            droidvm::network::Iptables iptables;
-            droidvm::network::OwnedFirewall owned_firewall(instance->directory_fd(), layout ? layout->owner() : getuid(), iptables);
+            // Helpers are gone: finish their PD rule/route/sysctl cleanup (root only).
+            std::unique_ptr<droidvm::network::PdOwnership> pd_ownership;
+            std::unique_ptr<droidvm::network::Iptables> iptables;
+            std::unique_ptr<droidvm::network::OwnedFirewall> owned_firewall;
+            std::unique_ptr<droidvm::network::LinuxFirewall> linux_firewall;
             std::unique_ptr<droidvm::network::Netbox> netbox;
             std::unique_ptr<droidvm::network::OwnedLinks> owned_links;
             std::unique_ptr<droidvm::network::OwnedRules> owned_rules;
             std::unique_ptr<droidvm::network::OwnedRoutes> owned_routes;
             std::unique_ptr<droidvm::network::OwnedPorts> owned_ports;
             std::unique_ptr<droidvm::network::PbridgeOwnership> owned_pbridge;
-            if (layout) {
-                netbox = std::make_unique<droidvm::network::Netbox>(
-                    (std::filesystem::absolute(data_directory) / "bin/netbox").string());
-                owned_links = std::make_unique<droidvm::network::OwnedLinks>(instance->directory_fd(), layout->owner(), *netbox);
-                owned_rules = std::make_unique<droidvm::network::OwnedRules>(instance->directory_fd(), layout->owner(), *owned_links);
-                const auto rule_failures = owned_rules->recover_all();
-                if (!rule_failures.empty()) throw std::runtime_error("Network rule recovery incomplete: " + droidvm::wire::stringify(rule_failures));
-                owned_routes = std::make_unique<droidvm::network::OwnedRoutes>(instance->directory_fd(), layout->owner(), *owned_links);
-                // pbridge veth ends are foreign ports of owned bridges too.
-                owned_pbridge = std::make_unique<droidvm::network::PbridgeOwnership>(instance->directory_fd(), layout->owner(), *netbox);
-                const auto pbridge_failures = owned_pbridge->recover_all();
-                if (!pbridge_failures.empty()) throw std::runtime_error("Network pbridge recovery incomplete: " + droidvm::wire::stringify(pbridge_failures));
-                owned_ports = std::make_unique<droidvm::network::OwnedPorts>(instance->directory_fd(), layout->owner(), *netbox);
-                const auto port_failures = owned_ports->recover_all(); // foreign uplinks leave owned bridges first
-                if (!port_failures.empty()) throw std::runtime_error("Network port recovery incomplete: " + droidvm::wire::stringify(port_failures));
-                const auto route_failures = owned_routes->recover_all();
-                if (!route_failures.empty()) throw std::runtime_error("Network route recovery incomplete: " + droidvm::wire::stringify(route_failures));
-                const auto failures = owned_links->recover_all();
-                if (!failures.empty()) throw std::runtime_error("Network link recovery incomplete: " + droidvm::wire::stringify(failures));
+            if (is_root) {
+                pd_ownership = std::make_unique<droidvm::network::PdOwnership>(instance->directory_fd(), layout ? layout->owner() : getuid());
+                const auto pd_failures = pd_ownership->recover_all();
+                if (!pd_failures.empty())
+                    throw std::runtime_error("Network PD recovery incomplete: " + droidvm::wire::stringify(pd_failures));
+                iptables = std::make_unique<droidvm::network::Iptables>();
+                owned_firewall = std::make_unique<droidvm::network::OwnedFirewall>(instance->directory_fd(), layout ? layout->owner() : getuid(), *iptables);
+                if (layout) {
+                    netbox = std::make_unique<droidvm::network::Netbox>(
+                        (std::filesystem::absolute(data_directory) / "bin/netbox").string());
+                    owned_links = std::make_unique<droidvm::network::OwnedLinks>(instance->directory_fd(), layout->owner(), *netbox);
+                    owned_rules = std::make_unique<droidvm::network::OwnedRules>(instance->directory_fd(), layout->owner(), *owned_links);
+                    const auto rule_failures = owned_rules->recover_all();
+                    if (!rule_failures.empty()) throw std::runtime_error("Network rule recovery incomplete: " + droidvm::wire::stringify(rule_failures));
+                    owned_routes = std::make_unique<droidvm::network::OwnedRoutes>(instance->directory_fd(), layout->owner(), *owned_links);
+                    // pbridge veth ends are foreign ports of owned bridges too.
+                    owned_pbridge = std::make_unique<droidvm::network::PbridgeOwnership>(instance->directory_fd(), layout->owner(), *netbox);
+                    const auto pbridge_failures = owned_pbridge->recover_all();
+                    if (!pbridge_failures.empty()) throw std::runtime_error("Network pbridge recovery incomplete: " + droidvm::wire::stringify(pbridge_failures));
+                    owned_ports = std::make_unique<droidvm::network::OwnedPorts>(instance->directory_fd(), layout->owner(), *netbox);
+                    const auto port_failures = owned_ports->recover_all(); // foreign uplinks leave owned bridges first
+                    if (!port_failures.empty()) throw std::runtime_error("Network port recovery incomplete: " + droidvm::wire::stringify(port_failures));
+                    const auto route_failures = owned_routes->recover_all();
+                    if (!route_failures.empty()) throw std::runtime_error("Network route recovery incomplete: " + droidvm::wire::stringify(route_failures));
+                    const auto failures = owned_links->recover_all();
+                    if (!failures.empty()) throw std::runtime_error("Network link recovery incomplete: " + droidvm::wire::stringify(failures));
+                }
+                // Retire stale guards only after their guest-facing links are gone (root only).
+                const auto firewall_failures = owned_firewall->recover_all();
+                if (!firewall_failures.empty())
+                    throw std::runtime_error("Network firewall recovery incomplete: " + droidvm::wire::stringify(firewall_failures));
+                linux_firewall = std::make_unique<droidvm::network::LinuxFirewall>(*owned_firewall);
             }
-            // Retire stale guards only after their guest-facing links are gone.
-            const auto firewall_failures = owned_firewall.recover_all();
-            if (!firewall_failures.empty())
-                throw std::runtime_error("Network firewall recovery incomplete: " + droidvm::wire::stringify(firewall_failures));
-            droidvm::network::LinuxFirewall linux_firewall(owned_firewall);
             droidvm::Fd files;
             const auto token = droidvm::random_id(false);
             const auto hash = droidvm::apk_sha256(apk); // fork before starting service threads.
@@ -494,6 +503,7 @@ int main(int argc, char** argv) {
             // Declared after vms/tasks: destroyed first, while both still exist.
             std::unique_ptr<droidvm::ConfigurationService> configuration;
             std::unique_ptr<droidvm::pkg::DiskOperationService> disk_operations;
+            std::unique_ptr<droidvm::pkg::WindowsOperationService> windows_service;
             droidvm::NetworkConfigService* network_config = nullptr; // owned by networks or configuration
             std::string tool_data_dir;
 #ifdef DROIDVM_PLATFORM_SERVICES
@@ -596,7 +606,13 @@ int main(int argc, char** argv) {
                 };
                 context.detach_nic = [&, internal](const std::string& network, const Json::Value& nic, const std::string& tap) {
                     if (network_config->exists(internal, network)) network_runtime->detach_nic(internal, network, nic, tap);
-                    else owned_links->cleanup(network + "/" + tap); // network gone: remove the TAP directly
+                    else if (owned_links) owned_links->cleanup(network + "/" + tap); // network gone: remove the TAP directly
+                };
+                context.nic_transport = [&, internal](const std::string& network, const std::string& tap) -> std::optional<droidvm::vm::NicTransport> {
+                    if (!network_runtime || !network_config || !network_config->exists(internal, network)) return std::nullopt;
+                    const auto attached = network_runtime->nic_attachment(internal, network, tap);
+                    if (!attached) return std::nullopt;
+                    return droidvm::vm::NicTransport{attached->transport, attached->socket_path};
                 };
                 context.warn = [&](const std::string& text) { if (log) log->write("WARN", text); };
                 context.info = [&](const std::string& text) { if (log) log->write("INFO", text); };
@@ -778,23 +794,31 @@ int main(int argc, char** argv) {
                 host_network = std::make_unique<droidvm::NetworkHostService>(
                     (std::filesystem::absolute(data_directory) / "bin/netbox").string());
                 const auto binaries = std::filesystem::absolute(data_directory) / "bin";
+                const auto run_dir_path = (std::filesystem::absolute(data_directory) / "run").string();
+                const auto qemu_bin = (std::filesystem::absolute(data_directory) / "usr/bin/qemu-system-aarch64").string();
                 network_runtime = std::make_unique<droidvm::NetworkService>(*network_config,
-                    [&, binaries](const Json::Value& config) -> std::unique_ptr<droidvm::network::Backend> {
+                    [&, binaries, run_dir_path, qemu_bin, is_root](const Json::Value& config) -> std::unique_ptr<droidvm::network::Backend> {
                         if (droidvm::config::string(config, "bridge_type") == "gvisor")
-                            return std::make_unique<droidvm::network::Gvswitch>((binaries / "gvswitch").string(), switch_runtime, netbox.get(), owned_links.get());
+                            return std::make_unique<droidvm::network::Gvswitch>((binaries / "gvswitch").string(), switch_runtime,
+                                is_root ? netbox.get() : nullptr, is_root ? owned_links.get() : nullptr, run_dir_path, qemu_bin);
+                        if (!is_root)
+                            throw droidvm::ServiceError(droidvm::ErrorCode::permission_denied,
+                                "Linux bridge networking requires root mode; use a gvisor network in ADB mode");
                         return std::make_unique<droidvm::network::LinuxBridge>(droidvm::network::LinuxBridge::Resources{
-                            *netbox, *owned_links, *owned_rules, *owned_routes, linux_firewall, pd_ownership, *owned_ports, *owned_pbridge, switch_runtime,
+                            *netbox, *owned_links, *owned_rules, *owned_routes, *linux_firewall, *pd_ownership, *owned_ports, *owned_pbridge, switch_runtime,
                             (binaries / "bridgedhcp").string(), (binaries / "pbridge").string(), files.get(),
                             [&](const Json::Value& network) { return vms->statics(network); }});
                     });
                 network_runtime->set_in_use([&](const std::string& network) { return vms->running_vm_using(network); });
                 network_runtime->request_autostart({"network-autostart", true, true, true});
-                host_ipv4 = std::make_unique<droidvm::network::HostIpv4Watch>(*netbox, switch_runtime, [&](const std::vector<std::string>& addresses) {
-                    linux_firewall.set_host_ipv4(addresses);
-                    std::string text;
-                    for (const auto& address : addresses) text += (text.empty() ? "" : ",") + address;
-                    if (log) log->write("INFO", "host IPv4 set [" + text + "]");
-                });
+                if (is_root && netbox && linux_firewall) {
+                    host_ipv4 = std::make_unique<droidvm::network::HostIpv4Watch>(*netbox, switch_runtime, [&](const std::vector<std::string>& addresses) {
+                        linux_firewall->set_host_ipv4(addresses);
+                        std::string text;
+                        for (const auto& address : addresses) text += (text.empty() ? "" : ",") + address;
+                        if (log) log->write("INFO", "host IPv4 set [" + text + "]");
+                    });
+                }
 #ifdef DROIDVM_PLATFORM_SERVICES
                 {
                     // HostAudioTable.start: crosvm re-reads <run>/audio_devices per stream.
@@ -833,7 +857,16 @@ int main(int argc, char** argv) {
             if (disk_defaults) dispatcher.set_disk_defaults(disk_defaults.get());
             if (usb_acm) dispatcher.set_usb_acm(usb_acm.get());
             if (android_display) dispatcher.set_android_display(android_display.get());
-            if (configuration) dispatcher.set_configuration(configuration.get());
+            if (configuration) {
+                dispatcher.set_configuration(configuration.get());
+                droidvm::pkg::WindowsOperationContext win_ctx;
+                win_ctx.configuration = configuration.get();
+                win_ctx.data_dir = tool_data_dir.empty() ? std::string("/data/data/") + DROIDVM_PACKAGE_NAME : tool_data_dir;
+                win_ctx.cache_dir = win_ctx.data_dir + "/cache/uup";
+                win_ctx.log = [&](const char* level, const std::string& text) { if (log) log->write(level, text); };
+                windows_service = std::make_unique<droidvm::pkg::WindowsOperationService>(std::move(win_ctx));
+                dispatcher.set_windows_operations(windows_service.get());
+            }
             if (usb && dispatcher.config_uploads()) dispatcher.config_uploads()->bind_usb_rules(
                 [&](const droidvm::CallContext&) { return usb->rules_snapshot(); },
                 [&](const droidvm::CallContext&, const std::string& revision, const Json::Value& rules) {
@@ -1260,6 +1293,11 @@ int main(int argc, char** argv) {
                                 detail.vms, id, detail.state, detail.image, detail.effective_compression);
                         }
                         , true
+                        , (windows_service && windows_service->available()) ? droidvm::web::windows_operations(tasks,
+                            [&](const droidvm::CallContext& caller, const Json::Value& request, droidvm::TaskControl& control) {
+                                if (!windows_service) throw droidvm::ServiceError(droidvm::ErrorCode::unavailable, "Windows tools unavailable");
+                                return windows_service->execute(caller, request, control);
+                            }) : droidvm::web::BackgroundOperations{}
                     }, usb ? droidvm::web::usb_operations(tasks, [&](const droidvm::CallContext&, const droidvm::web::UsbOperation& operation) {
                         Json::Value params;
                         params["device"] = operation.sysfs;
@@ -1348,6 +1386,7 @@ int main(int argc, char** argv) {
 #endif
             cleanup.attempt("packages", [&] { if (packages) packages->shutdown(); }, report_failure);
             cleanup.attempt("disk operations", [&] { if (disk_operations) disk_operations->shutdown(); }, report_failure);
+            cleanup.attempt("windows operations", [&] { if (windows_service) windows_service->shutdown(); }, report_failure);
             if (!cleanup.attempt("tasks", [&] { tasks.shutdown(); }, report_failure)) incomplete_worker_shutdown();
             if (!cleanup.attempt("rescue sessions", [&] { close_rescue_sessions(rescue_sessions, vms); }, report_failure))
                 incomplete_worker_shutdown();
@@ -1361,7 +1400,7 @@ int main(int argc, char** argv) {
             cleanup.attempt("networks", [&] { if (network_runtime) {
                 const auto failures = network_runtime->shutdown();
                 if (!failures.empty()) throw std::runtime_error("Network shutdown incomplete: " + droidvm::wire::stringify(failures));
-                linux_firewall.stop(); // every Linux network was removed above
+                if (linux_firewall) linux_firewall->stop(); // every Linux network was removed above
             } }, report_failure);
             if (cleanup.failed()) result = 1;
             if (log) log->write("INFO", "stopped exit=" + std::to_string(result));

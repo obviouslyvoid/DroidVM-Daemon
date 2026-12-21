@@ -2,6 +2,7 @@
 // Port of daemon/vm/VMInstance's lifecycle and the crosvm/QEMU backend
 // instances' start, cleanup and runControlCommand.
 #include "runtime.h"
+#include "vm/avf_command.h"
 #include "vm/boot_plan.h"
 #include "vm/crosvm_command.h"
 #include "vm/qemu_command.h"
@@ -23,6 +24,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +42,9 @@
 #include <thread>
 #include <tuple>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 extern char** environ;
 
@@ -48,6 +53,54 @@ namespace {
 using namespace std::chrono_literals;
 constexpr std::array state_names{"STOPPED", "STARTING", "RUNNING", "SUSPENDED", "STOPPING", "REBOOTING"};
 constexpr int crosvm_reset = 32; // CrosvmExit.RESET
+std::string read_android_property(const char* name) {
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX] = {};
+    const int len = __system_property_get(name, value);
+    return len > 0 ? std::string(value, static_cast<size_t>(len)) : std::string();
+#else
+    (void)name;
+    return {};
+#endif
+}
+bool needs_avf_root_staging(const std::string& path) {
+    static constexpr const char* prefixes[] = {
+        "/data/data/", "/data/user/", "/data/user_de/", "/data/adb/", "/data/misc/",
+    };
+    for (const char* prefix : prefixes) {
+        if (path.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+bool is_avf_fuse_storage(const std::string& path) {
+    static constexpr const char* prefixes[] = {
+        "/sdcard/", "/storage/", "/mnt/user/", "/data/media/",
+    };
+    for (const char* prefix : prefixes) {
+        if (path.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+void copy_staged_file(const std::string& src, const std::string& dst, bool chown_shell) {
+    std::ifstream in(src, std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot open boot file for AVF staging: " + src);
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Cannot create AVF staged file: " + dst);
+    out << in.rdbuf();
+    if (!out) throw std::runtime_error("Failed writing AVF staged file: " + dst);
+    out.close();
+    chmod(dst.c_str(), 0644);
+    if (chown_shell) (void)chown(dst.c_str(), 2000, 2000);
+}
+void write_staged_text(const std::string& dst, const std::string& text, bool chown_shell) {
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Cannot create AVF config file: " + dst);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!out) throw std::runtime_error("Failed writing AVF config file: " + dst);
+    out.close();
+    chmod(dst.c_str(), 0644);
+    if (chown_shell) (void)chown(dst.c_str(), 2000, 2000);
+}
 int64_t host_hugepage_capacity_pages() {
     std::ifstream input("/proc/meminfo");
     std::string key, unit;
@@ -382,8 +435,11 @@ Json::Value VmRuntime::snapshot() const {
     if (state_ == State::stopped && !worker_) actions.append("start");
     if (state_ == State::starting || state_ == State::running || state_ == State::suspended || state_ == State::rebooting) actions.append("stop");
     if (state_ == State::running && !reboot_requested_ && !control_uncertain_) {
-        actions.append("reboot"); actions.append("suspend");
-        if (process_) { actions.append("powerbtn"); actions.append("sleepbtn"); }
+        actions.append("reboot");
+        if (!avf_) {
+            actions.append("suspend");
+            if (process_) { actions.append("powerbtn"); actions.append("sleepbtn"); }
+        }
     }
     if (state_ == State::suspended && !reboot_requested_ && !control_uncertain_) actions.append("resume");
     return row;
@@ -559,7 +615,7 @@ bool VmRuntime::start_locked(bool relaunch, bool clear_logs) {
                     context_.hugepages.has("system_reserve_mb") && context_.hugepages.has("refill_stat") &&
                     context_.hugepages.has("pool_avail") && context_.pool))
                     throw std::runtime_error("Automatic memory requires a resizable hugepage module with reserve and acquire status controls");
-                if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) != "CROSVM")
+                if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) != "CROSVM")
                     throw std::runtime_error("Automatic memory is supported only by the Gunyah crosvm backend");
             } else {
                 const auto mb = std::max<int64_t>(config::integer(config, "memory_mb", 512), 64) + boot_guest_prealloc_mb(config);
@@ -584,6 +640,7 @@ bool VmRuntime::start_locked(bool relaunch, bool clear_logs) {
 }
 bool VmRuntime::setup_taps() {
     const auto config = this->config();
+    if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "AVF") return true;
     const auto& nets = config::member(config, "networks");
     if (!nets.isArray() || nets.empty()) return true;
     if (!context_.attach_nic) return false; // "has networks but no network store"
@@ -600,19 +657,30 @@ bool VmRuntime::setup_taps() {
                 std::lock_guard lock(state_mutex_);
                 config_["networks"][i]["tap_name"] = tap;
             }
-            context_.attach_nic(network, nic, tap);
+            auto attach_nic_cfg = nic;
+            attach_nic_cfg["_vmm"] = config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
+            context_.attach_nic(network, attach_nic_cfg, tap);
+            if (context_.nic_transport) {
+                if (auto transport = context_.nic_transport(network, tap)) {
+                    std::lock_guard lock(state_mutex_);
+                    nic_transports_[tap] = std::move(*transport);
+                }
+            }
             created.emplace_back(network, nic, tap);
         }
     } catch (const std::exception& error) {
         if (auto* stdio = log("stdio")) stdio->append(std::string("network setup failed: ") + error.what() + "\n");
+        { std::lock_guard lock(state_mutex_); nic_transports_.clear(); }
         for (const auto& [network, nic, tap] : created) try { context_.detach_nic(network, nic, tap); } catch (const std::exception&) {}
         return false;
     }
     return true;
 }
 void VmRuntime::cleanup_taps() {
+    { std::lock_guard lock(state_mutex_); nic_transports_.clear(); }
     if (!context_.detach_nic) return;
     const auto config = this->config();
+    if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "AVF") return;
     const auto& nets = config::member(config, "networks");
     if (!nets.isArray()) return;
     for (const auto& nic : nets) {
@@ -643,7 +711,7 @@ void VmRuntime::run() {
         std::optional<std::string> entry;
         Json::Value config;
         { std::lock_guard lock(state_mutex_); entry = boot_entry_; boot_entry_.reset(); config = config_; }
-        plan = resolve_boot(config, entry, {context_.lbx, context_.cache_dir + "/boot"});
+        plan = resolve_boot(config, entry, {context_.lbx, context_.cache_dir + "/boot", context_.data_dir});
         std::lock_guard lock(state_mutex_);
         config_["boot"] = config["boot"]; // BootConfig's accessors create what they read
     } catch (const std::exception& error) {
@@ -724,7 +792,7 @@ void VmRuntime::run() {
     try {
         bool panel_owned = false;
         { std::lock_guard lock(state_mutex_); panel_owned = static_cast<bool>(android_display_); }
-        if (!panel_owned && config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) != "QEMU" && crosvm_kms_screen(config)) {
+        if (!panel_owned && config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "CROSVM" && crosvm_kms_screen(config)) {
             if (!context_.android_display) throw std::runtime_error("Android display takeover is not available in this daemon");
             const bool default_stop_zygote = (access("/sys/module/sgpu", F_OK) == 0);
             const bool stop_zygote = config::boolean(config, "kms_stop_zygote", default_stop_zygote);
@@ -756,8 +824,8 @@ void VmRuntime::run() {
     std::vector<std::thread> readers;
     {
         std::lock_guard lock(state_mutex_);
-        readers.emplace_back(&VmRuntime::read_stream, this, process_->stdout_fd(), "stdout", true);
-        readers.emplace_back(&VmRuntime::read_stream, this, process_->stderr_fd(), "stderr", true);
+        if (process_->stdout_fd() >= 0) readers.emplace_back(&VmRuntime::read_stream, this, process_->stdout_fd(), "stdout", true);
+        if (process_->stderr_fd() >= 0) readers.emplace_back(&VmRuntime::read_stream, this, process_->stderr_fd(), "stderr", true);
         for (const auto& serial : serials_) readers.emplace_back(&VmRuntime::read_stream, this, serial.local_read.get(), serial.stream, false);
     }
     {
@@ -817,9 +885,15 @@ void VmRuntime::run() {
 }
 bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::string& failure) {
     mkdir(context_.run_dir.c_str(), 0700);
-    if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "QEMU") return launch_qemu(config, plan, failure);
+    const auto backend = config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
+    if (backend == "QEMU") return launch_qemu(config, plan, failure);
+    if (backend == "AVF") return launch_avf(config, plan, failure);
     CrosvmRun run;
-    { std::lock_guard lock(state_mutex_); run.preserve_disk_paths = static_cast<bool>(disk_lease_); }
+    {
+        std::lock_guard lock(state_mutex_);
+        run.preserve_disk_paths = static_cast<bool>(disk_lease_);
+        run.nic_transports = nic_transports_;
+    }
     std::vector<Fd> disk_io;
     if (run.preserve_disk_paths) {
         std::shared_ptr<config::DiskFileLeases::Lease> lease;
@@ -934,9 +1008,12 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         unlink(control_socket_->c_str());
         run.control_socket_path = control_socket_;
     }
-    const auto facts = probe_host({context_.owner, context_.run_dir + "/app-gids", context_.optimize_sdcard(),
-                                   plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string(),
-                                   std::string()});
+    HostFacts crosvm_root_hint;
+    crosvm_root_hint.data_dir = context_.data_dir;
+    const auto crosvm_root = command::data_dir(crosvm_root_hint);
+    const auto facts = probe_host({context_.owner, context_.run_dir + "/app-gids", geteuid() == 0 && context_.optimize_sdcard(),
+                                   plan.uefi ? (plan.vars.empty() ? crosvm_root + "/usr/share/droidvm/edk2-gunyah.vars.fd" : plan.vars) : std::string(),
+                                   std::string(), context_.data_dir});
     auto host = facts;
     host.data_dir = context_.data_dir;
     {
@@ -1050,12 +1127,23 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
     HostFacts root_hint;
     root_hint.data_dir = context_.data_dir;
     const auto qemu_root = command::data_dir(root_hint);
-    auto host = probe_host({context_.owner, context_.run_dir + "/app-gids", context_.optimize_sdcard(),
-                            plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string(),
-                            plan.uefi ? (plan.firmware.empty() ? qemu_root + "/usr/share/droidvm/edk2-qemu.fd" : plan.firmware) : std::string()});
+    auto host = probe_host({context_.owner, context_.run_dir + "/app-gids", geteuid() == 0 && context_.optimize_sdcard(),
+                            plan.uefi ? (plan.vars.empty() ? qemu_root + "/usr/share/droidvm/edk2-gunyah.vars.fd" : plan.vars) : std::string(),
+                            plan.uefi ? (plan.firmware.empty() ? qemu_root + "/usr/share/droidvm/edk2-qemu.fd" : plan.firmware) : std::string(),
+                            context_.data_dir});
     host.data_dir = context_.data_dir;
     auto run = qemu_sockets(config, host);
-    { std::lock_guard lock(state_mutex_); run.preserve_disk_paths = static_cast<bool>(disk_lease_); }
+    if (geteuid() != 0) {
+        const auto prefix = "@droidvm-qemu-" + id_;
+        run.qmp_socket_path = prefix + "-qmp";
+        run.uart_socket_path = prefix + "-uart";
+        if (run.agent_socket_path) run.agent_socket_path = prefix + "-agent";
+    }
+    {
+        std::lock_guard lock(state_mutex_);
+        run.preserve_disk_paths = static_cast<bool>(disk_lease_);
+        run.nic_transports = nic_transports_;
+    }
     run.file_length = [](const std::string& path) -> int64_t { struct stat info{}; return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : 0; };
     std::vector<Fd> disk_io; // Own through exec; QEMU then owns its inherited copies.
     if (run.preserve_disk_paths) {
@@ -1117,7 +1205,12 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
         std::lock_guard lock(state_mutex_);
         serials_.clear(); sockets_.clear();
         for (const auto& path : {run.qmp_socket_path, run.uart_socket_path, run.agent_socket_path})
-            if (path) { unlink(path->c_str()); sockets_.push_back(*path); }
+            if (path) {
+                if (path->empty() || (*path)[0] != '@') {
+                    unlink(path->c_str());
+                    sockets_.push_back(*path);
+                }
+            }
         qemu_ = true;
         control_socket_ = run.qmp_socket_path;
         vnc_endpoints_ = command.vnc_endpoints;
@@ -1130,9 +1223,17 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
             Fd socket_fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
             sockaddr_un address{};
             address.sun_family = AF_UNIX;
-            if (socket_fd.get() >= 0 && path.size() < sizeof(address.sun_path)) {
-                std::copy(path.begin(), path.end(), address.sun_path);
-                if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+            if (socket_fd.get() >= 0 && !path.empty() && path.size() < sizeof(address.sun_path)) {
+                socklen_t address_len = 0;
+                if (path[0] == '@') {
+                    address.sun_path[0] = '\0';
+                    std::copy(path.begin() + 1, path.end(), address.sun_path + 1);
+                    address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size());
+                } else {
+                    std::copy(path.begin(), path.end(), address.sun_path);
+                    address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+                }
+                if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), address_len) == 0) {
                     Fd writer(fcntl(socket_fd.get(), F_DUPFD_CLOEXEC, 0));
                     std::lock_guard lock(state_mutex_);
                     serials_.push_back({stream, std::move(socket_fd), std::move(writer), Fd(), Fd()});
@@ -1151,9 +1252,147 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
     }
     return true;
 }
+bool VmRuntime::launch_avf(const Json::Value& config, const BootPlan& plan, std::string& failure) {
+    static constexpr const char* vm_binary = "/apex/com.android.virt/bin/vm";
+    if (access(vm_binary, X_OK) != 0) {
+        failure = "Android Virtualization Framework (/apex/com.android.virt/bin/vm) is not available on this device";
+        return false;
+    }
+#ifdef __ANDROID__
+    const auto vm_supported = read_android_property("ro.boot.hypervisor.vm.supported");
+    if (vm_supported != "1" && vm_supported != "true") {
+        failure = "Unprotected AVF VMs are not supported on this device (ro.boot.hypervisor.vm.supported=" +
+            (vm_supported.empty() ? std::string("unset") : vm_supported) + ")";
+        return false;
+    }
+#endif
+    const bool root_mode = geteuid() == 0;
+    HostFacts host;
+    host.data_dir = context_.data_dir;
+    const auto data = command::data_dir(host);
+
+    std::string stage_dir;
+    if (root_mode) {
+        static constexpr const char* root_base = "/data/local/tmp/droidvm-avf";
+        mkdir(root_base, 0711);
+        chmod(root_base, 0711);
+        stage_dir = std::string(root_base) + "/" + id_;
+    } else {
+        stage_dir = context_.run_dir + "/avf-" + id_;
+    }
+    std::error_code fs_err;
+    std::filesystem::remove_all(stage_dir, fs_err);
+    if (mkdir(stage_dir.c_str(), 0700) != 0) {
+        failure = "Failed to create AVF staging directory " + stage_dir + ": " + std::strerror(errno);
+        return false;
+    }
+    if (root_mode) {
+        chmod(stage_dir.c_str(), 0755);
+        (void)chown(stage_dir.c_str(), 2000, 2000);
+    }
+    {
+        std::lock_guard lock(state_mutex_);
+        avf_stage_dir_ = stage_dir;
+    }
+
+    AvfRun run;
+    run.vm_binary = vm_binary;
+    run.config_path = stage_dir + "/config.json";
+    run.stage_dir = stage_dir;
+    run.hypervisor_version = read_android_property("ro.boot.hypervisor.version");
+    run.root_mode = root_mode;
+
+    try {
+        if (plan.uefi) {
+            const auto firmware = plan.firmware.empty()
+                ? command::path_join(data, "/usr/share/droidvm/edk2-gunyah.fd")
+                : plan.firmware;
+            if (root_mode && needs_avf_root_staging(firmware)) {
+                const auto staged = stage_dir + "/bootloader.fd";
+                copy_staged_file(firmware, staged, true);
+                run.bootloader_path = staged;
+            }
+        } else {
+            if (root_mode && !plan.kernel.empty() && needs_avf_root_staging(plan.kernel)) {
+                const auto staged = stage_dir + "/vmlinuz";
+                copy_staged_file(plan.kernel, staged, true);
+                run.kernel_path = staged;
+            }
+            if (root_mode && !plan.initrd.empty() && needs_avf_root_staging(plan.initrd)) {
+                const auto staged = stage_dir + "/initrd.img";
+                copy_staged_file(plan.initrd, staged, true);
+                run.initrd_path = staged;
+            }
+        }
+    } catch (const std::exception& error) {
+        failure = error.what();
+        return false;
+    }
+
+    {
+        const auto& disks = config["disks"];
+        if (disks.isArray() || disks.isObject()) {
+            for (const auto* slot : command::items(disks)) {
+                const auto path = command::string(*slot, "path");
+                if (path.empty()) continue;
+                if (command::java_enum(*slot, "bus", "VIRTIO", command::disk_buses) == "PFLASH") continue;
+                if (is_avf_fuse_storage(path)) {
+                    failure = "AVF virtmgr SELinux policy blocks FUSE/shared storage disks: " +
+                        path + " (place the disk under /data/local/tmp)";
+                    return false;
+                }
+                if (needs_avf_root_staging(path)) {
+                    failure = "AVF runs as shell (u:r:shell:s0) and cannot open disk in app-private storage: " +
+                        path + " (place the disk under /data/local/tmp)";
+                    return false;
+                }
+            }
+        }
+    }
+
+    AvfLaunch command;
+    try { command = avf_command(config, run, plan, host); }
+    catch (const std::exception& error) { failure = error.what(); return false; }
+    for (const auto& warning : command.warnings) context_.warn("VM " + id_ + ": " + warning);
+
+    try {
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "  ";
+        writer["emitUTF8"] = true;
+        write_staged_text(run.config_path, Json::writeString(writer, command.vm_config), root_mode);
+    } catch (const std::exception& error) {
+        failure = error.what();
+        return false;
+    }
+
+    int out[2], in[2];
+    if (pipe2(out, O_CLOEXEC) != 0) {
+        failure = std::string("Failed to create AVF console output pipe: ") + std::strerror(errno);
+        return false;
+    }
+    if (pipe2(in, O_CLOEXEC) != 0) {
+        const int err = errno;
+        close(out[0]);
+        close(out[1]);
+        failure = std::string("Failed to create AVF console input pipe: ") + std::strerror(err);
+        return false;
+    }
+    std::array<int, 3> stdio_override{in[0], out[1], -1};
+    {
+        std::lock_guard lock(state_mutex_);
+        serials_.clear();
+        serials_.push_back(Serial{"uart", Fd(out[0]), Fd(in[1]), Fd(out[1]), Fd(in[0])});
+        avf_ = true;
+        qemu_ = false;
+        control_socket_.reset();
+    }
+    if (!spawn(command.argv, command.env, std::nullopt, "avf", failure, {}, {}, stdio_override)) return false;
+    return true;
+}
 bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<std::pair<std::string, std::string>>& env,
                       const std::optional<std::string>& strace_dir, const char* label, std::string& failure,
-                      const std::vector<int>& preserve_fds, const std::vector<int>& cpu_affinity) {
+                      const std::vector<int>& preserve_fds, const std::vector<int>& cpu_affinity,
+                      std::array<int, 3> stdio_override) {
     if (context_.private_console && strace_dir) {
         failure = "Tracing is unavailable for a private VM";
         return false;
@@ -1174,7 +1413,9 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
     write_quiet("/proc/sys/vm/compact_memory", "1");
     ChildOptions options;
     options.preserve_fds = preserve_fds;
+    options.stdio = stdio_override;
     options.argv = argv;
+    options.drop_to_shell = (std::string_view(label) == "avf" && geteuid() == 0);
     {
         // One line with the exact argv, so a launch can be reproduced from the log.
         std::string line;
@@ -1185,11 +1426,28 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
         context_.info("Executing: " + line);
     }
     options.environment = merged_environment(env);
-    options.limits = {{RLIMIT_NOFILE, 65536, 65536}, {RLIMIT_MEMLOCK, RLIM_INFINITY, RLIM_INFINITY}};
+    if (geteuid() == 0) {
+        options.limits = {{RLIMIT_NOFILE, 65536, 65536}, {RLIMIT_MEMLOCK, RLIM_INFINITY, RLIM_INFINITY}};
+    } else {
+        auto add_clamped = [&](int resource, rlim_t want) {
+            struct rlimit current{};
+            if (getrlimit(resource, &current) != 0) return;
+            const rlim_t target = current.rlim_max == RLIM_INFINITY ? want : std::min(want, current.rlim_max);
+            if (target > current.rlim_cur) options.limits.push_back({resource, target, current.rlim_max});
+        };
+        add_clamped(RLIMIT_NOFILE, 65536);
+        add_clamped(RLIMIT_MEMLOCK, RLIM_INFINITY);
+    }
     if (context_.private_console) options.limits.push_back({RLIMIT_CORE, 0, 0});
     {
         std::lock_guard lock(state_mutex_);
-        for (const auto& serial : serials_) { options.preserve_fds.push_back(serial.remote_write.get()); options.preserve_fds.push_back(serial.remote_read.get()); }
+        auto is_stdio = [&](int fd) {
+            return fd < 0 || fd == stdio_override[0] || fd == stdio_override[1] || fd == stdio_override[2];
+        };
+        for (const auto& serial : serials_) {
+            if (!is_stdio(serial.remote_write.get())) options.preserve_fds.push_back(serial.remote_write.get());
+            if (!is_stdio(serial.remote_read.get())) options.preserve_fds.push_back(serial.remote_read.get());
+        }
     }
     std::unique_ptr<HelperIdentity> identity;
     if (context_.identities) {
@@ -1280,15 +1538,23 @@ void VmRuntime::cleanup_backend() {
     // the sentinel can bring the Android display HAL back.
     panel.reset();
     for (const auto& owner : acm) context_.acm->release(owner);
-    std::lock_guard lock(state_mutex_);
-    if (control_socket_) { unlink(control_socket_->c_str()); control_socket_.reset(); }
-    for (const auto& path : sockets_) unlink(path.c_str());
-    sockets_.clear(); qemu_ = false;
-    vnc_endpoints_.clear();
-    webrtc_endpoints_.clear();
-    serials_.clear();
-    if (!identity_.name.empty() && context_.identities) {
-        try { context_.identities->cleanup(identity_.name); identity_.directory = Fd(); identity_.name.clear(); } catch (const std::exception&) {}
+    std::optional<std::string> stage_dir;
+    {
+        std::lock_guard lock(state_mutex_);
+        if (control_socket_) { unlink(control_socket_->c_str()); control_socket_.reset(); }
+        for (const auto& path : sockets_) unlink(path.c_str());
+        sockets_.clear(); qemu_ = false; avf_ = false;
+        stage_dir.swap(avf_stage_dir_);
+        vnc_endpoints_.clear();
+        webrtc_endpoints_.clear();
+        serials_.clear();
+        if (!identity_.name.empty() && context_.identities) {
+            try { context_.identities->cleanup(identity_.name); identity_.directory = Fd(); identity_.name.clear(); } catch (const std::exception&) {}
+        }
+    }
+    if (stage_dir) {
+        std::error_code fs_err;
+        std::filesystem::remove_all(*stage_dir, fs_err);
     }
 }
 void VmRuntime::finish_stopped(int code) {
@@ -1336,8 +1602,16 @@ int VmRuntime::send_qmp(const std::string& command) {
     Fd socket_fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    if (socket_fd.get() < 0 || path->size() >= sizeof(address.sun_path)) return -1;
-    std::copy(path->begin(), path->end(), address.sun_path);
+    if (socket_fd.get() < 0 || path->empty() || path->size() >= sizeof(address.sun_path)) return -1;
+    socklen_t address_len = 0;
+    if ((*path)[0] == '@') {
+        address.sun_path[0] = '\0';
+        std::copy(path->begin() + 1, path->end(), address.sun_path + 1);
+        address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path->size());
+    } else {
+        std::copy(path->begin(), path->end(), address.sun_path);
+        address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path->size() + 1);
+    }
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     auto ready = [&](short events) {
         for (;;) {
@@ -1349,7 +1623,7 @@ int VmRuntime::send_qmp(const std::string& command) {
             return result > 0 && (fd.revents & (events | POLLERR | POLLHUP));
         }
     };
-    if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), address_len) != 0) {
         if (errno != EINPROGRESS || !ready(POLLOUT)) return -1;
         int error = 0; socklen_t length = sizeof(error);
         if (getsockopt(socket_fd.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error) return -1;
@@ -1375,9 +1649,16 @@ int VmRuntime::send_qmp(const std::string& command) {
     return qmp_control(request, send_all, receive) ? 0 : -1;
 }
 int VmRuntime::send_control(const std::string& command) {
-    bool qemu;
-    { std::lock_guard lock(state_mutex_); qemu = qemu_; }
+    bool qemu = false, avf = false;
+    { std::lock_guard lock(state_mutex_); qemu = qemu_; avf = avf_; }
     if (qemu) return send_qmp(command);
+    if (avf) {
+        if (command != "stop") return -1;
+        std::lock_guard lock(state_mutex_);
+        if (!process_) return -1;
+        process_->request_stop();
+        return 0;
+    }
     const char* request = command == "stop" ? "Exit" : command == "powerbtn" ? "Powerbtn" : command == "sleepbtn" ? "Sleepbtn" :
         command == "resume" ? "ResumeVcpus" : command == "suspend" ? "SuspendVcpus" : nullptr;
     std::optional<std::string> path;

@@ -20,6 +20,7 @@
 #include "usb/service.h"
 #include "pkg/service.h"
 #include "pkg/disk_operation.h"
+#include "pkg/windows_operation.h"
 #include <atomic>
 #include <chrono>
 
@@ -113,6 +114,9 @@ public:
             throw std::invalid_argument("Disk operations require the coordinated disk owner");
         disk_operations_ = service;
     }
+    void set_windows_operations(pkg::WindowsOperationService* service) {
+        windows_operations_ = service;
+    }
     bool background(const std::string& command) const;
     Json::Value execute_background(const CallContext& caller, const std::string& command, const Json::Value& request);
     TaskService& workers() { return tasks_; }
@@ -148,6 +152,7 @@ private:
     DiskConfigService* disk_config_ = nullptr;
     ConfigurationService* configuration_ = nullptr;
     pkg::DiskOperationService* disk_operations_ = nullptr;
+    pkg::WindowsOperationService* windows_operations_ = nullptr;
     std::unique_ptr<VmConfigUploads> vm_uploads_;
     bool vms_swept_ = false;
     // Transport-thread state of the automatic configuration redo retry.

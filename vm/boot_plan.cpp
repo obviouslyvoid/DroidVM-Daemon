@@ -280,7 +280,8 @@ BootPlan resolve_boot(Json::Value& config, const std::optional<std::string>& ent
             } catch (const std::runtime_error&) {}
             if (cmdline.empty()) cmdline = default_manual_cmdline;
         }
-        return {false, "", "", false, builtin_kernel(), builtin_initrd(), cmdline, "DroidVM built-in kernel", false};
+        const auto& base = tools.data_dir.empty() ? data_dir : tools.data_dir;
+        return {false, "", "", false, base + "/usr/share/droidvm/vmlinuz", base + "/usr/share/droidvm/initramfs.img", cmdline, "DroidVM built-in kernel", false};
     }
     if (config::java_enum(boot, "protocol", "UEFI", {"UEFI", "LINUX"}) == "UEFI") {
         auto& uefi = child(boot, "uefi");
@@ -291,7 +292,9 @@ BootPlan resolve_boot(Json::Value& config, const std::optional<std::string>& ent
     auto& kernel_boot = child(boot, "linux");
     if (config::java_enum(kernel_boot, "source", "MANUAL", {"IMAGE", "MANUAL"}) == "MANUAL") {
         const auto kernel = config::string(child(boot, "linux"), "kernel");
-        if (kernel == edk2_firmware()) return {true, "", "", false, "", "", "", {}, false}; // pre-boot{} EDK2 kernel
+        const auto& base = tools.data_dir.empty() ? data_dir : tools.data_dir;
+        if (kernel == edk2_firmware() || kernel == base + "/usr/share/droidvm/edk2-gunyah.fd")
+            return {true, "", "", false, "", "", "", {}, false}; // pre-boot{} EDK2 kernel
         const auto initrd = config::string(child(boot, "linux"), "initrd");
         return {false, "", "", false, kernel, initrd, config::string(child(boot, "linux"), "cmdline"), {}, false};
     }

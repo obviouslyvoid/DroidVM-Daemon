@@ -13,6 +13,7 @@ struct HostProbe {
     bool optimize_sdcard = true; // appConfig KEY_OPTIMIZE_SDCARD
     std::string vars_path; // pflash vars file whose size picks the block size
     std::string firmware_path; // QEMU firmware path for 64 MiB pflash0 size check
+    std::string data_dir; // empty = compile-time /data/data/<package>
 };
 HostFacts probe_host(const HostProbe& probe);
 // HostSocName.get: SoC property, marketing name from the app's chip table.

@@ -106,6 +106,7 @@ bool usb_command(const std::string& command) {
 }
 bool package_command(const std::string& command) { return command == "vm_export" || command == "vm_import"; }
 bool disk_operation_command(const std::string& command) { return command == "disk_operation_start" || command == "disk_operation_recover"; }
+bool windows_operation_command(const std::string& command) { return command == "windows_operation_start"; }
 bool vm_command(const std::string& command) {
     return std::find(vm_commands.begin(), vm_commands.end(), command) != vm_commands.end();
 }
@@ -199,6 +200,7 @@ bool RequestDispatcher::background(const std::string& command) const {
     if (disk_config_ && disk_upload_command(command)) return true;
     if (configuration_ && configuration_command(command)) return true;
     if (disk_operations_ && disk_operation_command(command)) return true;
+    if (windows_operations_ && windows_operation_command(command)) return true;
     if (networks_ && network_upload_command(command)) return true;
     return (vm_config_ && (command == "vm_config_apply" || command == "vm_start_configured" || vm_upload_command(command))) || (display_attach_ && command == "display_attach") || (usb_ && usb_command(command)) || (packages_ && package_command(command)) ||
         (host_network_ && host_command(command)) || (vms_ && vm_command(command)) || (keyboard_ && keyboard_command(command)) ||
@@ -362,6 +364,39 @@ Json::Value RequestDispatcher::execute_background(const CallContext& caller, con
             return result;
         } catch (const ServiceError& error) { return failure(error); }
         catch (...) { return failure(ServiceError(ErrorCode::internal, "Configuration outcome unknown; recover and reload before further operations")); }
+    }
+    if (windows_operations_ && windows_operation_command(command)) {
+        try {
+            if (!caller.authenticated) throw ServiceError(ErrorCode::unauthenticated, "Authentication required");
+            if (!caller.administrator || !caller.manage_tasks)
+                throw ServiceError(ErrorCode::permission_denied, "Windows operation permission required");
+            if (!windows_operations_->available())
+                throw ServiceError(ErrorCode::unavailable, "wintool binary is not installed");
+            if (!request.isObject() || !request["operation"].isObject())
+                throw ServiceError(ErrorCode::invalid_argument, "Windows operation request must contain an operation object");
+            for (const auto& key : request.getMemberNames()) {
+                if (key != "type" && key != "command" && key != "request_id" && key != "operation")
+                    throw ServiceError(ErrorCode::invalid_argument, "Unexpected Windows operation field");
+            }
+            const auto normalized = pkg::validate_windows_operation(request["operation"]);
+            const auto action = normalized["action"].asString();
+            TaskSpec spec;
+            spec.kind = "windows_operation";
+            spec.resource = "windows:" + action;
+            spec.result_bytes = 256u << 10;
+            spec.cancellable = true;
+            spec.background = true;
+            const auto ref = tasks_.submit(caller, std::move(spec),
+                [svc = windows_operations_, caller, normalized](TaskControl& control) {
+                    return svc->execute(caller, normalized, control);
+                });
+            Json::Value result(Json::objectValue);
+            result["success"] = true;
+            result["epoch"] = ref.epoch;
+            result["task_id"] = ref.id;
+            return result;
+        } catch (const ServiceError& error) { return failure(error); }
+        catch (...) { return failure(ServiceError(ErrorCode::internal, "Windows operation admission failed")); }
     }
     if (disk_operations_ && disk_operation_command(command)) {
         try {
@@ -925,6 +960,7 @@ Json::Value RequestDispatcher::execute(ClientSession& session, const std::string
     }
     if (std::find(commands.begin(), commands.end(), command) == commands.end() && !(vm_config_ && vm_config_command(command))
         && !(configuration_ && configuration_command(command)) && !(disk_operations_ && disk_operation_command(command))
+        && !(windows_operations_ && windows_operation_command(command))
         && !(disk_config_ && (command == "disk_config_status" || command == "disk_config_snapshot" || disk_upload_command(command)))) {
         auto result = system_.execute(session.caller, command, request);
         if (command == "capabilities" && result["success"].asBool()) {
@@ -1086,6 +1122,10 @@ Json::Value RequestDispatcher::execute(ClientSession& session, const std::string
                 result["disk_operation_options"].append("cpus");
                 result["service_api_minor"] = 26;
             }
+            if (windows_operations_ && windows_operations_->available()) {
+                result["commands"].append("windows_operation_start");
+                result["windows_operations"] = "tasks-v1";
+            }
         }
         return result;
     }
@@ -1094,7 +1134,8 @@ Json::Value RequestDispatcher::execute(ClientSession& session, const std::string
         if (!caller.authenticated) throw ServiceError(ErrorCode::unauthenticated, "Authentication required");
         Json::Value result;
         result["success"] = true;
-        if ((configuration_ && configuration_command(command)) || (disk_operations_ && disk_operation_command(command))) {
+        if ((configuration_ && configuration_command(command)) || (disk_operations_ && disk_operation_command(command))
+            || (windows_operations_ && windows_operation_command(command))) {
             return execute_background(caller, command, request);
         } else if (disk_config_ && disk_upload_command(command)) {
             return execute_background(caller, command, request);

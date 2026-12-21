@@ -52,6 +52,8 @@ struct QemuRun {
     bool preserve_disk_paths = false;
     std::optional<QemuDiskGraph> disk_graph; // Present means every slot must resolve to retained IO.
     std::map<std::string, int> direct_disk_fds; // PFLASH/PMEM raw files, separate from block FD sets.
+    // Userspace gvswitch attachments keyed by tap_name (empty/absent = kernel TAP).
+    std::map<std::string, NicTransport> nic_transports;
 };
 struct QemuLaunch {
     std::vector<std::string> argv;

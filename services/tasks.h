@@ -23,6 +23,15 @@ struct TaskProgress {
     std::string phase, unit;
     uint64_t completed = 0;
     std::optional<uint64_t> total;
+    Json::Value details;
+    TaskProgress() = default;
+    TaskProgress(
+        std::string p,
+        std::string u,
+        uint64_t c = 0,
+        std::optional<uint64_t> t = std::nullopt,
+        Json::Value d = {})
+        : phase(std::move(p)), unit(std::move(u)), completed(c), total(t), details(std::move(d)) {}
 };
 struct TaskView {
     TaskRef ref;

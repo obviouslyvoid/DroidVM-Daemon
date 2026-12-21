@@ -106,7 +106,7 @@ Fd open_clone_directory(const std::string& path) {
 bool install_without_replacing(int directory, const std::string& from, const std::string& to) {
     if (linkat(directory, from.c_str(), directory, to.c_str(), 0) == 0) return false;
     int error = errno;
-    if (error == EPERM || error == EOPNOTSUPP || error == ENOSYS || error == EXDEV || error == EMLINK) {
+    if (error == EPERM || error == EACCES || error == EOPNOTSUPP || error == ENOSYS || error == EXDEV || error == EMLINK) {
         if (syscall(SYS_renameat2, directory, from.c_str(), directory, to.c_str(), RENAME_NOREPLACE) == 0) return true;
         error = errno;
         if (error == EINVAL || error == ENOSYS || error == EOPNOTSUPP) {
@@ -759,8 +759,11 @@ TaskCompletion DiskOperationService::Operation::rewrite(TaskControl& control) {
         record["device"] = Json::UInt64(made.st_dev); record["inode"] = Json::UInt64(made.st_ino);
         owner_.put_record(record);
         // Keep the replacement accessible exactly like the original image.
-        if (fchown(output.get(), source.st_uid, source.st_gid) != 0 || fchmod(output.get(), source.st_mode & 07777) != 0)
+        const bool root = geteuid() == 0;
+        if (root && fchown(output.get(), source.st_uid, source.st_gid) != 0)
             throw ServiceError(ErrorCode::io_error, errno_message("copy disk ownership", errno));
+        if (fchmod(output.get(), source.st_mode & 07777) != 0 && (root || errno != EPERM))
+            throw ServiceError(ErrorCode::io_error, errno_message("copy disk permissions", errno));
         if (!fresh_) {
             char label[256];
             const auto length = fgetxattr(lease_->read_fd(chain_.front().path), "security.selinux", label, sizeof(label));

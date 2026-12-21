@@ -48,9 +48,16 @@ public:
         if (fd_.get() < 0) fail(ControlFailure::io, "control socket creation failed");
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
-        std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
-        if (connect(fd_.get(), reinterpret_cast<sockaddr*>(&address),
-                    offsetof(sockaddr_un, sun_path) + path.size() + 1) == 0) return;
+        socklen_t address_len = 0;
+        if (!path.empty() && path[0] == '@') {
+            address.sun_path[0] = '\0';
+            std::memcpy(address.sun_path + 1, path.c_str() + 1, path.size() - 1);
+            address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size());
+        } else {
+            std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+            address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+        }
+        if (connect(fd_.get(), reinterpret_cast<sockaddr*>(&address), address_len) == 0) return;
         // Linux AF_UNIX EAGAIN means a full listen queue, not EINPROGRESS.
         // No transparent reconnect: all retries belong to the state machine.
         if (errno != EINPROGRESS) fail(ControlFailure::io, "control socket connect failed");
@@ -200,7 +207,9 @@ void extensions(std::string_view text) {
 }
 ControlHttp::ControlHttp(std::string socket_path, std::string token) :
     socket_path_(std::move(socket_path)), token_(std::move(token)) {
-    if (socket_path_.empty() || socket_path_[0] != '/' || socket_path_.size() >= sizeof(sockaddr_un::sun_path) ||
+    if (socket_path_.empty() || (socket_path_[0] != '/' && socket_path_[0] != '@') ||
+        (socket_path_[0] == '@' && socket_path_.size() < 2) ||
+        socket_path_.size() >= sizeof(sockaddr_un::sun_path) ||
         socket_path_.find('\0') != std::string::npos)
         fail(ControlFailure::invalid_request, "invalid control socket path");
     if (token_.empty() || token_.size() > 256 || token_.front() == '=') fail(ControlFailure::invalid_request, "invalid control token");

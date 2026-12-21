@@ -16,6 +16,7 @@
 #include "store/disk_file_leases.h"
 #include "store/disk_config.h"
 #include <json/json.h>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -79,6 +80,7 @@ struct RuntimeContext {
     std::function<Json::Value()> app_config = [] { return Json::Value(Json::objectValue); }; // ServerContext.appConfig
     // NetworkInstance.attachNic/detachNic; attach throws with the legacy text.
     std::function<void(const std::string& network, const Json::Value& nic, const std::string& tap)> attach_nic, detach_nic;
+    std::function<std::optional<NicTransport>(const std::string& network, const std::string& tap)> nic_transport;
     std::function<void(const std::string&)> warn = [](const std::string&) {}; // daemon log
     std::function<void(const std::string&)> info = [](const std::string&) {};
     // KeyboardGrabManager.onVmState on every transition; onGuestStatus for keyboard status records.
@@ -149,7 +151,7 @@ public:
     }
     // getControlSocketPath(): crosvm's control socket while it has a backend;
     // nullopt for QEMU, whose socket is QMP.
-    std::optional<std::string> crosvm_control_socket() const { std::lock_guard lock(state_mutex_); return qemu_ ? std::nullopt : control_socket_; }
+    std::optional<std::string> crosvm_control_socket() const { std::lock_guard lock(state_mutex_); return (qemu_ || avf_) ? std::nullopt : control_socket_; }
     void clear_logs();
     std::vector<std::string> streams() const;
     ConsoleLog* log(const std::string& stream) const;
@@ -213,8 +215,11 @@ private:
     std::atomic<uint64_t> hugepage_generation_{0};
     std::optional<std::string> control_socket_, boot_entry_;
     bool qemu_ = false; // control_socket_ is a QMP socket
+    bool avf_ = false; // launched via Android /apex/com.android.virt/bin/vm run
+    std::optional<std::string> avf_stage_dir_; // per-run staging dir cleaned on stop
     std::vector<VncEndpoint> vnc_endpoints_; // Actual launch output; state_mutex_.
     std::vector<WebrtcEndpoint> webrtc_endpoints_; // Actual launch output; state_mutex_.
+    std::map<std::string, NicTransport> nic_transports_; // tap_name -> userspace socket attachment; state_mutex_.
     std::vector<std::string> sockets_; // QEMU chardev sockets removed at cleanup
     std::vector<Serial> serials_;
     std::vector<std::string> acm_owners_; // ResolvedSerial.acmDevPath holders
@@ -234,9 +239,11 @@ private:
     void run();
     bool launch(const Json::Value& config, const BootPlan& plan, std::string& failure);
     bool launch_qemu(const Json::Value& config, const BootPlan& plan, std::string& failure);
+    bool launch_avf(const Json::Value& config, const BootPlan& plan, std::string& failure);
     bool spawn(const std::vector<std::string>& argv, const std::vector<std::pair<std::string, std::string>>& env,
                const std::optional<std::string>& strace_dir, const char* label, std::string& failure,
-               const std::vector<int>& preserve_fds = {}, const std::vector<int>& cpu_affinity = {});
+               const std::vector<int>& preserve_fds = {}, const std::vector<int>& cpu_affinity = {},
+               std::array<int, 3> stdio_override = {-1, -1, -1});
     int send_qmp(const std::string& command);
     void reap_and_cleanup();
     void finish_stopped(int code);

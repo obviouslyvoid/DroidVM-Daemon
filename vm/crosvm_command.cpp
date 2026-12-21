@@ -623,11 +623,22 @@ struct Builder {
             args.push_back(arg);
         }
     }
-    void networks() {
+    void networks(CrosvmLaunch& launch) {
         if (!present(item, "networks")) return;
         for (const auto* net : items(item["networks"])) {
             const auto tap = string(*net, "tap_name", "");
             if (tap.empty()) continue;
+            const auto attached = run.nic_transports.find(tap);
+            if (attached != run.nic_transports.end() && !attached->second.transport.empty()) {
+                if (attached->second.transport == "vhost-user") {
+                    if (!string(*net, "mac_address", "").empty())
+                        launch.warnings.push_back("crosvm vhost-user-net ignores host-side mac option for " + tap);
+                    args.push_back("--vhost-user-net");
+                    args.push_back(attached->second.socket_path);
+                    continue;
+                }
+                throw std::runtime_error("crosvm does not support userspace network transport '" + attached->second.transport + "' (requires TAP or vhost-user)");
+            }
             auto arg = "tap-name=" + tap;
             const auto mac = string(*net, "mac_address", "");
             if (!mac.empty()) arg += ",mac=" + mac;
@@ -1002,7 +1013,7 @@ struct Builder {
                 ",underrun=" + lower(java_enum(peripheral, "underrun", "SILENCE", sound_underruns));
         }
         std::string cfg = host.viosnd_dump_exists ? "backend=file" : "backend=aaudio";
-        if (host.viosnd_dump_exists) cfg += ",playback_path=/data/data/cn.classfun.droidvm/cache,playback_size=4194304";
+        if (host.viosnd_dump_exists) cfg += ",playback_path=" + path_join(data_dir, "cache") + ",playback_size=4194304";
         cfg += ",capture=" + java_bool(!inputs.empty());
         cfg += ",num_output_devices=" + decimal(static_cast<int64_t>(outputs.size()));
         cfg += ",num_input_devices=" + decimal(static_cast<int64_t>(inputs.size()));
@@ -1360,7 +1371,7 @@ struct Builder {
         if (run.control_socket_path) { args.push_back("--socket"); args.push_back(*run.control_socket_path); }
         if (host.soc_name) { args.push_back("--smbios"); args.push_back("processor-version=" + *host.soc_name); }
         disks(launch);
-        networks();
+        networks(launch);
         shared_dirs();
         gpu(*hypervisor == "GUNYAH");
         exporters_args(launch);
@@ -1419,6 +1430,10 @@ struct Builder {
                         env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", radv_xclipse);
                 } else if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !non_adreno) {
                     env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", turnip);
+                } else if (gfxstream && api != "VULKAN_PANVK") {
+                    // Android system Vulkan HALs (e.g. Mali-G925) reject OpaqueFd image format
+                    // queries used by gfxstream's Android default; AHardwareBuffer is native.
+                    env.emplace_back("GFXSTREAM_EXTERNAL_MEMORY_MODE", "AndroidAHB");
                 }
                 if (is_xclipse) {
                     env.emplace_back("CROSVM_PKVM_STATIC_BAR", "1");
@@ -1530,7 +1545,7 @@ bool allocates_pci_boot_fb(const Json::Value& item) {
     // Matches crosvm#23: Gunyah crosvm allocates the 64 MiB PCI BAR4 linear boot
     // framebuffer outside --mem only when a virtio-gpu device is attached and
     // simplefb is not enabled (never for headless VMs, simplefb, or QEMU).
-    return java_enum(item, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "CROSVM" &&
+    return java_enum(item, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "CROSVM" &&
         has_gpu_device(item) && !screen_enabled(item, simplefb);
 }
 }

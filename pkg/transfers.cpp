@@ -176,7 +176,7 @@ bool discard_image_directories(std::vector<CreatedImageDirectory>& created) {
 bool install_image_name(int directory, const std::string& from, const std::string& to) {
     if (linkat(directory, from.c_str(), directory, to.c_str(), 0) == 0) return false;
     const int error = errno;
-    if ((error == EPERM || error == EOPNOTSUPP || error == ENOSYS || error == EXDEV || error == EMLINK) &&
+    if ((error == EPERM || error == EACCES || error == EOPNOTSUPP || error == ENOSYS || error == EXDEV || error == EMLINK) &&
             syscall(SYS_renameat2, directory, from.c_str(), directory, to.c_str(), RENAME_NOREPLACE) == 0) return true;
     throw ServiceError(errno == EEXIST ? ErrorCode::conflict : ErrorCode::io_error, "Cannot install image without replacing an existing file");
 }
@@ -707,8 +707,11 @@ TaskCompletion TransferService::install_image(const CallContext& caller, const s
         if (observe_package_file(input) != observed)
             throw ServiceError(ErrorCode::conflict, "Uploaded image changed during installation");
         verify_size(output.get(), source.size);
-        if (fchown(output.get(), parent_identity.st_uid, parent_identity.st_gid) != 0 || fchmod(output.get(), 0644) != 0)
+        const bool root = geteuid() == 0;
+        if (root && fchown(output.get(), parent_identity.st_uid, parent_identity.st_gid) != 0)
             throw ServiceError(ErrorCode::io_error, "Cannot set installed image ownership");
+        if (fchmod(output.get(), 0644) != 0 && (root || errno != EPERM))
+            throw ServiceError(ErrorCode::io_error, "Cannot set installed image permissions");
         sync_file(output.get()); verify_directory();
         struct stat current{};
         if (fstatat(directory.get(), temporary.c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0 ||

@@ -21,7 +21,7 @@ ForegroundRequest foreground_request(vm::State state, const Json::Value& config,
     ForegroundRequest request;
     if (state == vm::State::stopped || !config.isObject()) return request;
     // Only crosvm attaches these devices; QEMU ignores the rows.
-    if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) != "CROSVM") return request;
+    if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) != "CROSVM") return request;
     const auto& rows = member(config, "peripherals");
     if (!rows.isArray()) return request;
     vm::HostFacts camera_host;

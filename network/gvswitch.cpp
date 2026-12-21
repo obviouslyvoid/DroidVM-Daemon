@@ -14,12 +14,52 @@
 #include <algorithm>
 #include <bit>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <system_error>
+#include <unistd.h>
 
 namespace droidvm::network {
-Gvswitch::Gvswitch(std::string executable, SwitchRuntime& runtime, const Netbox* netbox, OwnedLinks* links)
-    : executable_(std::move(executable)), runtime_(runtime), netbox_(netbox), links_(links) {
+namespace {
+bool memfd_available() {
+#ifdef SYS_memfd_create
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "droidvm-vu-probe", 1u /* MFD_CLOEXEC */));
+    if (fd >= 0) { close(fd); return true; }
+#endif
+    return false;
+}
+bool qemu_supports_vhost_user(const std::string& qemu_path) {
+    if (qemu_path.empty() || access(qemu_path.c_str(), X_OK) != 0) return false;
+    static std::mutex cache_mutex;
+    static std::map<std::string, bool> cache;
+    {
+        std::lock_guard lock(cache_mutex);
+        const auto found = cache.find(qemu_path);
+        if (found != cache.end()) return found->second;
+    }
+    bool supported = false;
+    try {
+        ChildOptions opts;
+        opts.argv = {qemu_path, "-machine", "none", "-display", "none", "-nodefaults", "-netdev", "vhost-user,id=p,chardev=c"};
+        const auto res = Child(opts).communicate({}, std::chrono::seconds(3), 4096);
+        const auto combined = res.output + "\n" + res.error;
+        supported = !res.timed_out &&
+            combined.find("not compiled") == std::string::npos &&
+            combined.find("Invalid parameter") == std::string::npos &&
+            combined.find("chardev") != std::string::npos;
+    } catch (const std::exception&) {
+        supported = false;
+    }
+    std::lock_guard lock(cache_mutex);
+    cache[qemu_path] = supported;
+    return supported;
+}
+}
+Gvswitch::Gvswitch(std::string executable, SwitchRuntime& runtime, const Netbox* netbox, OwnedLinks* links,
+    std::string run_dir, std::string qemu_executable)
+    : executable_(std::move(executable)), runtime_(runtime), netbox_(netbox), links_(links),
+      run_dir_(std::move(run_dir)), qemu_executable_(std::move(qemu_executable)) {
     if (executable_.empty() || executable_[0] != '/' || executable_.find('\0') != std::string::npos)
         throw std::invalid_argument("gvswitch executable must be an absolute path");
 }
@@ -60,11 +100,12 @@ void Gvswitch::start(const Json::Value& config) {
     // Both processes resolve the daemon's pinned FD, not a replaceable or
     // potentially overlong app-data path. The FD remains open until stop.
     const auto path = "/proc/" + std::to_string(getpid()) + "/fd/" + std::to_string(allocation_.directory.get());
+    const auto listen_socket = userspace_mode() ? ("@droidvm-gv-" + allocation_.name) : (path + "/s");
     const auto token = random_id(false);
-    client_ = std::make_unique<ControlHttp>(path + "/s", token);
-    socket_ = path + "/s";
+    client_ = std::make_unique<ControlHttp>(listen_socket, token);
+    socket_ = listen_socket;
     ChildOptions options;
-    options.argv = {executable_, "-listen", path + "/s", "-auth-token", token, "-config", path + "/config.json"};
+    options.argv = {executable_, "-listen", listen_socket, "-auth-token", token, "-config", path + "/config.json"};
     if (config::boolean(config, "stp")) options.argv.push_back("-stp");
     HelperIdentity identity(allocation_.directory.get(), runtime_.owner());
     identity.arm(options);
@@ -80,7 +121,12 @@ void Gvswitch::recover(const Json::Value& config) {
     try { stop(); } catch (...) { retain_taps_ = false; throw; }
     retain_taps_ = false;
     start(config);
-    for (const auto& [tap, nic] : std::map(attached_)) try { post_port(nic, tap); } catch (const std::exception&) {}
+    for (const auto& [tap, nic] : std::map(attached_)) {
+        try {
+            if (userspace_mode()) post_userspace_port(nic, tap);
+            else post_port(nic, tap);
+        } catch (const std::exception&) {}
+    }
 }
 void Gvswitch::remove_directory() {
     if (allocation_.name.empty()) return;
@@ -90,12 +136,15 @@ void Gvswitch::remove_directory() {
 void Gvswitch::stop() {
     ready_ = false;
     installed_.clear(); failures_.clear();
+    attachments_.clear();
     process_.stop(); client_.reset();
     if (process_.status().running) throw std::runtime_error("gvswitch did not stop");
     remove_directory();
     if (retain_taps_) return;
     Json::Value failures(Json::arrayValue);
-    for (const auto& [tap, nic] : attached_) try { release_tap(tap); } catch (const std::exception& error) { failures.append(error.what()); }
+    if (links_) {
+        for (const auto& [tap, nic] : attached_) try { release_tap(tap); } catch (const std::exception& error) { failures.append(error.what()); }
+    }
     attached_.clear();
     if (!failures.empty()) throw ServiceError(ErrorCode::io_error, "VM TAP cleanup incomplete: " + wire::stringify(failures));
 }
@@ -110,10 +159,39 @@ void Gvswitch::release_tap(const std::string& tap) {
     const auto rows = links_->cleanup(tap_owner(tap));
     if (!rows.empty()) throw ServiceError(ErrorCode::io_error, "VM TAP cleanup incomplete: " + wire::stringify(rows));
 }
+std::string Gvswitch::userspace_socket_path(const std::string& tap) const {
+    if (!allocation_.name.empty()) {
+        const auto abstract_name = "@droidvm-gv-" + allocation_.name + "-" + tap;
+        if (abstract_name.size() < 104) return abstract_name;
+    }
+    return "@droidvm-gv-" + std::to_string(getpid()) + "-" + tap;
+}
+std::optional<NicAttachment> Gvswitch::attachment_info(const std::string& tap) const {
+    const auto found = attachments_.find(tap);
+    if (found == attachments_.end()) return std::nullopt;
+    return found->second;
+}
 void Gvswitch::attach(const Json::Value& nic, const std::string& tap) {
-    if (!netbox_ || !links_) throw std::runtime_error("VM attachment is not supported by this network");
     if (!client_ || !ready_) throw std::runtime_error("gvswitch not running");
     if (attached_.contains(tap)) { const auto previous = attached_.at(tap); detach(previous, tap); }
+    if (userspace_mode()) {
+        try {
+            post_userspace_port(nic, tap);
+        } catch (...) {
+            attached_.erase(tap);
+            const auto found = attachments_.find(tap);
+            if (found != attachments_.end()) {
+                if (!found->second.socket_path.empty() && found->second.socket_path[0] != '@')
+                    unlink(found->second.socket_path.c_str());
+                attachments_.erase(found);
+            }
+            try { call(HttpMethod::remove, "/api/v1/ports/" + tap); } catch (const std::exception&) {}
+            remove_leases(nic, tap);
+            remove_forwards(tap);
+            throw;
+        }
+        return;
+    }
     // A foreign link of this name is never deleted, unlike the legacy deleteTap.
     for (const auto& row : netbox_->links())
         if (config::string(row, "ifname") == tap) throw ServiceError(ErrorCode::conflict, "TAP " + tap + " already exists");
@@ -130,6 +208,46 @@ void Gvswitch::attach(const Json::Value& nic, const std::string& tap) {
         try { release_tap(tap); } catch (const std::exception&) {}
         throw;
     }
+}
+void Gvswitch::post_userspace_port(const Json::Value& nic, const std::string& tap) {
+    Json::Value port;
+    port["identifier"] = tap;
+    const auto& vlan = config::member(nic, "vlan_id");
+    port["vlan"] = (vlan.type() == Json::intValue || vlan.type() == Json::uintValue) && vlan.isInt64()
+        ? std::bit_cast<int32_t>(static_cast<uint32_t>(vlan.asInt64())) : 4095;
+    if (config::boolean(nic, "isolated")) port["isolated"] = true;
+    const auto mac = config::string(nic, "mac_address");
+    if (config::boolean(nic, "mac_security") && !mac.empty()) port["port_security"] = mac;
+    port["mode"] = "server";
+    port["auto_remove"] = false;
+    port["bpdu_guard"] = true;
+
+    const auto sock = userspace_socket_path(tap);
+    port["local"] = sock;
+
+    std::string chosen;
+    ControlResponse response;
+    const auto vmm = config::string(nic, "_vmm");
+    const bool try_vhost = memfd_available() &&
+        (vmm == "CROSVM" || qemu_executable_.empty() || qemu_supports_vhost_user(qemu_executable_));
+    if (try_vhost) {
+        if (!sock.empty() && sock[0] != '@') unlink(sock.c_str());
+        port["transport"] = "vhost-user";
+        response = call(HttpMethod::post, "/api/v1/ports", &port);
+        if (response.success()) chosen = "vhost-user";
+    }
+    if (chosen.empty()) {
+        if (!sock.empty() && sock[0] != '@') unlink(sock.c_str());
+        port["transport"] = "unix";
+        response = call(HttpMethod::post, "/api/v1/ports", &port);
+        if (!response.success())
+            throw std::runtime_error("gvswitch userspace port create failed (" + std::to_string(response.code) + "): " + response.body);
+        chosen = "unix";
+    }
+    attached_[tap] = nic;
+    attachments_[tap] = NicAttachment{chosen, sock};
+    apply_leases(nic, tap);
+    install_forwards(nic, tap);
 }
 void Gvswitch::post_port(const Json::Value& nic, const std::string& tap) {
     Json::Value port;
@@ -263,11 +381,18 @@ void Gvswitch::remove_forwards(const std::string& tap) {
 }
 void Gvswitch::detach(const Json::Value& nic, const std::string& tap) {
     attached_.erase(tap);
+    const auto found = attachments_.find(tap);
+    std::string sock;
+    if (found != attachments_.end()) {
+        sock = found->second.socket_path;
+        attachments_.erase(found);
+    }
     if (client_) {
         try { call(HttpMethod::remove, "/api/v1/ports/" + tap); } catch (const std::exception&) {}
         remove_leases(nic, tap);
         remove_forwards(tap);
     }
+    if (!sock.empty()) unlink(sock.c_str());
     if (links_) release_tap(tap);
 }
 void Gvswitch::live_details(Json::Value& data) const {

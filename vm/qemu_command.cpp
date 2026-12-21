@@ -211,6 +211,16 @@ struct Builder {
         if (!any && !boolean(item, "audio_enabled", any_screen())) return;
         add({"-audiodev", "aaudio,id=snd0", "-device", std::string("virtio-sound-pci,audiodev=snd0,") + pci});
     }
+    bool has_vhost_user_nic() const {
+        if (!present(item, "networks")) return false;
+        for (const auto* net : items(item["networks"])) {
+            const auto tap = string(*net, "tap_name", "");
+            if (tap.empty()) continue;
+            const auto attached = run.nic_transports.find(tap);
+            if (attached != run.nic_transports.end() && attached->second.transport == "vhost-user") return true;
+        }
+        return false;
+    }
     void networks() {
         bool any = false;
         // An absent (or null) "networks" and one with no tap both get the default NIC.
@@ -219,6 +229,27 @@ struct Builder {
             if (tap.empty()) continue;
             any = true;
             const auto mac = string(*net, "mac_address", "");
+            const auto attached = run.nic_transports.find(tap);
+            auto chardev_socket_path = [](const std::string& path) -> std::string {
+                if (!path.empty() && path[0] == '@')
+                    return "path=" + qemu_option_value(path.substr(1)) + ",abstract=on";
+                return "path=" + qemu_option_value(path);
+            };
+            if (attached != run.nic_transports.end() && attached->second.transport == "vhost-user") {
+                add({"-chardev", "socket,id=char_" + tap + "," + chardev_socket_path(attached->second.socket_path)});
+                add({"-netdev", "vhost-user,id=net_" + tap + ",chardev=char_" + tap});
+                add({"-device", "virtio-net-pci,netdev=net_" + tap + (mac.empty() ? "" : ",mac=" + mac) + "," + pci});
+                continue;
+            }
+            if (attached != run.nic_transports.end() && attached->second.transport == "unix") {
+                const auto& sock = attached->second.socket_path;
+                const auto addr = (!sock.empty() && sock[0] == '@')
+                    ? ("addr.path=" + qemu_option_value(sock.substr(1)) + ",addr.abstract=on")
+                    : ("addr.path=" + qemu_option_value(sock));
+                add({"-netdev", "stream,id=net_" + tap + ",server=off,addr.type=unix," + addr});
+                add({"-device", "virtio-net-pci,netdev=net_" + tap + (mac.empty() ? "" : ",mac=" + mac) + "," + pci});
+                continue;
+            }
             add({"-device", "virtio-net-pci,netdev=net_" + tap + (mac.empty() ? "" : ",mac=" + mac) + "," + pci});
             add({"-netdev", "tap,ifname=" + tap + ",script=no,downscript=no,id=net_" + tap});
         }
@@ -282,11 +313,13 @@ struct Builder {
         } else if (*hypervisor == "SOFT") args.push_back("tcg,thread=multi,tb-size=128");
         else throw std::invalid_argument("Unsupported hypervisor: " + *hypervisor);
         const bool soft = *hypervisor == "SOFT";
+        const bool vhost_user = !agent && has_vhost_user_nic();
         auto machine = string(item, "machine_type", "virt");
         auto protection = java_enum(item, "protected_vm", def_protected.c_str(), protections);
         if (soft) protection = "PROTECTED_NORMAL";
         const bool confidential = protection == "PROTECTED_PROTECTED" || protection == "PROTECTED_WITHOUT_FIRMWARE";
         if (confidential) machine += ",confidential-guest-support=prot0";
+        if (vhost_user) machine += ",memory-backend=mem0";
         add({"-machine", machine});
         const auto configured_cpu = trim(string(item, "cpu_model", ""));
         std::string cpu = !configured_cpu.empty() ? configured_cpu : (soft ? "cortex-a710" : "host");
@@ -298,7 +331,10 @@ struct Builder {
         launch.cpu_affinity = parse_qemu_cpu_set(string(item, "cpu_affinity", ""));
         if (launch.cpu_affinity.empty() && *hypervisor == "KVM")
             launch.cpu_affinity = auto_homogeneous_cluster(cpus, host.cpu_cores);
-        add({"-m", decimal(std::max<int64_t>(integer(item, "memory_mb", 512), 64)) + "M"});
+        const auto memory_mb = std::max<int64_t>(integer(item, "memory_mb", 512), 64);
+        add({"-m", decimal(memory_mb) + "M"});
+        if (vhost_user)
+            add({"-object", "memory-backend-memfd,id=mem0,size=" + decimal(memory_mb) + "M,share=on"});
         if (confidential)
             add({"-object", "arm-confidential-guest,id=prot0,swiotlb-size=" + decimal(std::max<int64_t>(integer(item, "swiotlb_mb", 256), 1)) + "M"});
         if (boot.uefi) {
@@ -325,6 +361,12 @@ struct Builder {
             usb();
         }
         disks();
+        auto socket_target = [](const std::optional<std::string>& path) -> std::string {
+            const auto value = or_null(path);
+            if (!value.empty() && value[0] == '@')
+                return "path=" + qemu_option_value(value.substr(1)) + ",abstract=on";
+            return "path=" + value;
+        };
         if (!agent) {
             networks();
             shared_dirs();
@@ -332,12 +374,17 @@ struct Builder {
             gpu(launch);
             vnc(launch);
         } else {
-            add({"-chardev", "socket,id=agent0,path=" + or_null(run.agent_socket_path) + ",server=on,wait=off"});
+            add({"-chardev", "socket,id=agent0," + socket_target(run.agent_socket_path) + ",server=on,wait=off"});
             add({"-device", "virtio-serial-pci,id=agent-bus," + std::string(pci)});
             add({"-device", "virtconsole,chardev=agent0,name=org.droidvm.agent"});
         }
-        add({"-chardev", "socket,id=uart0,path=" + or_null(run.uart_socket_path) + ",server=on,wait=on", "-serial", "chardev:uart0"});
-        add({"-qmp", "unix:" + or_null(run.qmp_socket_path) + ",server,nowait", "-nodefaults"});
+        add({"-chardev", "socket,id=uart0," + socket_target(run.uart_socket_path) + ",server=on,wait=on", "-serial", "chardev:uart0"});
+        if (run.qmp_socket_path && !run.qmp_socket_path->empty() && (*run.qmp_socket_path)[0] == '@') {
+            add({"-chardev", "socket,id=qmp0," + socket_target(run.qmp_socket_path) + ",server=on,wait=off",
+                 "-mon", "chardev=qmp0,mode=control", "-nodefaults"});
+        } else {
+            add({"-qmp", "unix:" + or_null(run.qmp_socket_path) + ",server,nowait", "-nodefaults"});
+        }
         extra_options(item, args);
     }
 };

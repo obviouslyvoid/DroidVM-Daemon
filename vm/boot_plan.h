@@ -17,6 +17,7 @@ struct BootPlan {
 struct BootTools {
     std::string lbx; // AssetUtils.getAssetBinaryPath("lbx")
     std::string cache_root; // DATA_DIR/cache/boot
+    std::string data_dir; // empty = compile-time /data/data/<package>
 };
 // The legacy constants are built from the compile-time DATA_DIR, not the
 // daemon's --data-dir spelling, so paths stay byte-identical.

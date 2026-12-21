@@ -273,6 +273,12 @@ void NetworkService::detach_nic(const CallContext& caller, const std::string& id
     if (target->backend) target->backend->detach(nic, tap);
     target->attached_taps.erase(tap);
 }
+std::optional<network::NicAttachment> NetworkService::nic_attachment(const CallContext& caller, const std::string& id, const std::string& tap) {
+    auto target = slot(caller, id);
+    std::lock_guard operation(target->operation);
+    if (!target->backend) return std::nullopt;
+    return target->backend->attachment_info(tap);
+}
 Json::Value NetworkService::forward_failures(const CallContext& caller, const std::string& id) {
     auto target = slot(caller, id);
     std::unique_lock operation(target->operation, std::try_to_lock);

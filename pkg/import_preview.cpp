@@ -169,8 +169,11 @@ std::unique_ptr<Source> ImportSource::open_logical() {
 }
 bool builtin_boot_file(const std::string& path) {
     const auto& firmware = vm::edk2_firmware();
+    static const std::string adb_share = "/data/local/tmp/droidvm/usr/share/droidvm";
     static const std::set<std::string> builtins{vm::builtin_kernel(), vm::builtin_initrd(), firmware, vm::edk2_vars(),
         firmware.substr(0, firmware.rfind('/')) + "/edk2-qemu.fd",
+        adb_share + "/vmlinuz", adb_share + "/initramfs.img", adb_share + "/edk2-gunyah.fd",
+        adb_share + "/edk2-gunyah.vars.fd", adb_share + "/edk2-qemu.fd",
         "/apex/com.android.virt/etc/fs/microdroid_kernel", "/apex/com.android.virt/etc/microdroid_initrd_normal.img",
         "/apex/com.android.virt/etc/microdroid_initrd_debuggable.img"};
     return builtins.contains(path);

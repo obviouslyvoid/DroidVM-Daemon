@@ -19,6 +19,7 @@ struct ChildOptions {
     std::vector<droidvm_process_limit> limits;
     std::array<int, 3> stdio{-1, -1, -1};
     bool new_process_group = true;
+    bool drop_to_shell = false;
     // Runs in the parent after fork, with exec gated until it returns. A
     // thrown persistence error aborts/reaps the child and is propagated intact.
     std::function<void(pid_t)> before_exec;

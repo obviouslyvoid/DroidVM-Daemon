@@ -531,13 +531,14 @@ void inherit_directory_access(int directory, int parent) {
     struct stat ancestor{}, opened{};
     if (fstat(parent, &ancestor) != 0 || fstat(directory, &opened) != 0)
         throw Error(errno_message("inspect directory access", errno));
-    if ((opened.st_uid != ancestor.st_uid || opened.st_gid != ancestor.st_gid)
+    const bool root = geteuid() == 0;
+    if (root && (opened.st_uid != ancestor.st_uid || opened.st_gid != ancestor.st_gid)
             && fchown(directory, ancestor.st_uid, ancestor.st_gid) != 0)
         throw Error(errno_message("set directory ownership", errno));
     if (fstat(directory, &opened) != 0)
         throw Error(errno_message("inspect directory permissions", errno));
     const auto mode = ancestor.st_mode & 0777;
-    if ((opened.st_mode & 0777) != mode && fchmod(directory, mode) != 0)
+    if ((opened.st_mode & 0777) != mode && fchmod(directory, mode) != 0 && (root || errno != EPERM))
         throw Error(errno_message("set directory permissions", errno));
 }
 bool make_dirs(const std::string& path, bool durable) {

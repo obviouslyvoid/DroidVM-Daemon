@@ -237,9 +237,14 @@ Json::Value migrate_vm(Json::Value item) {
 Json::Value vm_streams(const Json::Value& config) {
     Json::Value result(Json::arrayValue);
     for (const char* name : {"stdout", "stderr", "stdio"}) result.append(name);
-    if (java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "QEMU") {
+    const auto backend = java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
+    if (backend == "QEMU") {
         result.append("uart");
         if (boolean(config, "agent_mode", false)) result.append("agent");
+        return result;
+    }
+    if (backend == "AVF") {
+        result.append("uart");
         return result;
     }
     // One text console per app-console serial port, as CrosvmBackendInstance.
@@ -299,7 +304,7 @@ constexpr BootFile boot_files[] = {{"uefi", "firmware"}, {"uefi", "vars"}, {"lin
 Json::Value vm_host_access(const Json::Value& vm, const TrustedPath& trusted_boot_file) {
     Json::Value result(Json::arrayValue);
     // QEMU exports a directory as its own (root) user; crosvm maps it to the app unless root_access.
-    const bool qemu = java_enum(vm, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "QEMU";
+    const bool qemu = java_enum(vm, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "QEMU";
     entries(member(vm, "shared_dirs"), "shared_dirs", [&](const std::string& option, const Json::Value& dir) {
         if (!exported_dir(dir)) return;
         auto row = finding("shared_dir", option, string(dir, "path") + " (tag " + string(dir, "tag") + ")");

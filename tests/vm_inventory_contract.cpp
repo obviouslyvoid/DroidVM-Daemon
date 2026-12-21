@@ -2202,6 +2202,27 @@ void daemon_bugfix_contracts() {
         check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "MT6991 Mali does not get Turnip render ICD");
         check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == "libvulkan.so",
             "MT6991 Mali redirects default TURNIP blit to the system Vulkan loader");
+        check(env_of(launch, "GFXSTREAM_EXTERNAL_MEMORY_MODE").empty(),
+            "Venus does not set GFXSTREAM_EXTERNAL_MEMORY_MODE");
+
+        cfg["gpu_backend"] = "GPU_GFXSTREAM";
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "MT6991 Mali GfxStream does not get Turnip");
+        check(env_of(launch, "GFXSTREAM_EXTERNAL_MEMORY_MODE") == "AndroidAHB",
+            "MT6991 Mali GfxStream selects AndroidAHB external memory mode");
+
+        host.has_kgsl = true;
+        host.soc_name = "SM8650";
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(!env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "Adreno GfxStream keeps Turnip");
+        check(env_of(launch, "GFXSTREAM_EXTERNAL_MEMORY_MODE").empty(),
+            "Adreno Turnip GfxStream keeps default OpaqueFd external memory mode");
+
+        cfg["gpu_api"] = "VULKAN_SYSTEM";
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "Explicit VULKAN_SYSTEM skips Turnip");
+        check(env_of(launch, "GFXSTREAM_EXTERNAL_MEMORY_MODE") == "AndroidAHB",
+            "Explicit VULKAN_SYSTEM GfxStream selects AndroidAHB external memory mode");
     }
 
     // #79 & #80: QEMU pflash0/pflash1 64 MiB gate, ramfb ROM check, smt=false default, cpu_model & big.LITTLE affinity.

@@ -135,6 +135,10 @@ struct VncRun {
     std::optional<int64_t> port; // VMInstance.resolveVncConfig setVncPort
     std::optional<std::string> password; // VMInstance.resolveVncConfig setVncPassword
 };
+struct NicTransport {
+    std::string transport;   // "vhost-user" or "unix"; empty = kernel TAP
+    std::string socket_path;
+};
 struct CrosvmRun {
     // Managed disks must use the same paths admitted by the file lease.
     bool preserve_disk_paths = false;
@@ -155,6 +159,8 @@ struct CrosvmRun {
     // The read end of the VM's GNSS port (GnssPort): a VIRTIO_GNSS row's
     // named virtio-console port takes its input from it. Absent: no receiver.
     std::optional<int> gnss_input_fd;
+    // Userspace gvswitch attachments keyed by tap_name (empty/absent = kernel TAP).
+    std::map<std::string, NicTransport> nic_transports;
 };
 // A --webrtc-server listener: crosvm serves its viewer page at http://host:port/?token=.
 struct WebrtcEndpoint {

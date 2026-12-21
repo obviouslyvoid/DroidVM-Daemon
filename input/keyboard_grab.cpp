@@ -245,7 +245,7 @@ void KeyboardGrab::save(const KeyboardGrabConfig& config) {
                 rest.remove_prefix(static_cast<size_t>(count));
             }
             ok = rest.empty() && fsync(file.get()) == 0 && fchmod(file.get(), 0600) == 0 &&
-                fchown(file.get(), owner.st_uid, owner.st_gid) == 0;
+                (geteuid() != 0 || fchown(file.get(), owner.st_uid, owner.st_gid) == 0);
         }
     }
     ok = ok && renameat(files_.get(), staging.c_str(), files_.get(), KeyboardGrabConfig::name) == 0;

@@ -20,6 +20,7 @@ struct droidvm_process_options {
     size_t limit_count;
     int stdio[3]; // -1 creates a pipe; otherwise duplicate this caller-owned FD.
     int new_process_group;
+    int drop_to_shell; // When root, switch to Android shell uid/gid/groups before exec.
 };
 struct droidvm_process_result {
     pid_t pid;

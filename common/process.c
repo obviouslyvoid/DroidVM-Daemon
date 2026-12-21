@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -146,6 +147,11 @@ int droidvm_process_spawn_gated(const struct droidvm_process_options* options, s
             do { received = read(gate[0], &release, 1); } while (received < 0 && errno == EINTR);
             close(gate[0]);
             if (received != 1 || release != 1) _exit(126);
+        }
+        if (options->drop_to_shell && geteuid() == 0) {
+            static const gid_t shell_groups[] = {2000, 1015, 1028, 1078, 1079, 3003};
+            (void)setgroups(sizeof(shell_groups) / sizeof(shell_groups[0]), shell_groups);
+            if (setgid(2000) || setuid(2000)) child_error(report[1], DROIDVM_EXEC_IMAGE, errno);
         }
         execve(options->argv[0], options->argv, options->envp ? options->envp : environ);
         child_error(report[1], DROIDVM_EXEC_IMAGE, errno);
