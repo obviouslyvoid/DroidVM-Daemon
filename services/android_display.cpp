@@ -1036,10 +1036,8 @@ public:
         if (level_ == 3 && bt <= 450) next = 2;
         if (level_ == 2 && bt <= 425) next = 1;
         if (level_ == 1 && bt <= 395) next = 0;
-        if (next != level_) {
-            level_ = next;
-            lift(level_);
-        }
+        level_ = next;
+        lift(level_);
 #endif
     }
     void restore() {
