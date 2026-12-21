@@ -1592,6 +1592,14 @@ int android_display_sentinel_main() {
             try {
                 ChildOptions opts;
                 opts.argv = {watched_bin, "stop", watched_sock};
+                const auto slash = watched_bin.rfind('/');
+                if (slash != std::string::npos) {
+                    const auto bin_dir = watched_bin.substr(0, slash);
+                    const auto usr_slash = bin_dir.rfind('/');
+                    if (usr_slash != std::string::npos) {
+                        opts.env.emplace_back("LD_LIBRARY_PATH", bin_dir.substr(0, usr_slash) + "/lib");
+                    }
+                }
                 Child stop_cmd(opts);
                 (void)stop_cmd.communicate({}, 1500ms, 4096);
             } catch (...) {}

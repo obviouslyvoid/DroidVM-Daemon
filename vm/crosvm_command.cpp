@@ -701,10 +701,10 @@ struct Builder {
                     // Static PCI BAR memfd size: power-of-two MiB clamped to [128 MiB, 1 GiB].
                     const int64_t req_mb = std::clamp<int64_t>(integer(item, "gpu_venus_pool_mb", 512), 128, 1024);
                     const uint64_t bar_bytes = std::bit_ceil(static_cast<uint64_t>(req_mb)) * 1024ULL * 1024ULL;
-                    // Pure Venus on the selected host Vulkan ICD (guests use Mesa Zink for GL).
-                    // virglrenderer still requires egl=true,gles=true for internal init even when
-                    // only the venus capset is exposed to the guest.
-                    arg += ",context-types=venus,vulkan=true,egl=true,gles=true,udmabuf=false,pci-bar-size=" +
+                    // Expose virgl2 alongside venus so stock Linux libgbm/Mutter gets hardware GL
+                    // (without falling back to llvmpipe/SIGILL) while Vulkan/GTK4 clients use
+                    // Venus on the selected host Vulkan ICD (RADV-Xclipse / System / Custom).
+                    arg += ",context-types=virgl2:venus,vulkan=true,egl=true,gles=true,udmabuf=false,pci-bar-size=" +
                         decimal(static_cast<int64_t>(bar_bytes));
                 } else {
                     arg += std::string(",context-types=") + (xring_o1() ? "virgl2:venus" : "venus") +
