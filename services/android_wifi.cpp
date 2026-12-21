@@ -12,8 +12,11 @@
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #endif
@@ -84,8 +87,85 @@ bool android_wifi_lease_matches(const Json::Value& plan, const std::string& even
 #ifdef __ANDROID__
 namespace {
 constexpr const char* config_path = "/data/vendor/wifi/wpa/wpa_supplicant.conf";
+constexpr const char* wifi_store_path = "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml";
 constexpr const char* supplicant_path = "/vendor/bin/hw/wpa_supplicant";
 constexpr const char* cli_path = "/vendor/bin/wpa_cli";
+constexpr const char* iw_path = "/system/bin/iw";
+
+std::string xml_unescape(std::string s) {
+    const std::pair<const char*, const char*> reps[] = {
+        {"&quot;", "\""}, {"&apos;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&amp;", "&"}
+    };
+    for (const auto& [from, to] : reps) {
+        for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos;) {
+            s.replace(pos, std::char_traits<char>::length(from), to);
+            pos += std::char_traits<char>::length(to);
+        }
+    }
+    return s;
+}
+std::string xml_string_tag(const std::string& block, const std::string& name) {
+    const std::string open = "<string name=\"" + name + "\">";
+    const auto start = block.find(open);
+    if (start == std::string::npos) return {};
+    const auto end = block.find("</string>", start + open.size());
+    if (end == std::string::npos) return {};
+    return xml_unescape(block.substr(start + open.size(), end - (start + open.size())));
+}
+std::string strip_quotes(std::string s) {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') return s.substr(1, s.size() - 2);
+    return s;
+}
+// Build a single network={} block for ssid from Android's WifiConfigStore.xml (Android 14+ / Samsung).
+std::string build_network_block_from_store(const std::string& xml, const std::string& target_ssid) {
+    size_t pos = 0;
+    while ((pos = xml.find("<WifiConfiguration>", pos)) != std::string::npos) {
+        const auto end = xml.find("</WifiConfiguration>", pos);
+        if (end == std::string::npos) break;
+        const auto block = xml.substr(pos, end - pos);
+        pos = end + 20;
+        const auto ssid = strip_quotes(xml_string_tag(block, "SSID"));
+        if (ssid != target_ssid) continue;
+        const auto psk = strip_quotes(xml_string_tag(block, "PreSharedKey"));
+        std::string out = "\nnetwork={\n\tssid=\"" + ssid + "\"\n";
+        if (!psk.empty()) {
+            out += "\tpsk=\"" + psk + "\"\n";
+        } else {
+            out += "\tkey_mgmt=NONE\n";
+        }
+        out += "}\n";
+        return out;
+    }
+    return {};
+}
+std::string wpa_ctrl_command(const std::string& ctrl_dir, const std::string& iface, const std::string& cmd) {
+    const std::string server_path = ctrl_dir + "/" + iface;
+    const std::string client_path = ctrl_dir + "/cli-" + std::to_string(getpid()) + ".sock";
+    unlink(client_path.c_str());
+    Fd sock(socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+    need(sock.get() >= 0, "cannot create wpa ctrl socket");
+    sockaddr_un local{};
+    local.sun_family = AF_UNIX;
+    need(client_path.size() < sizeof(local.sun_path), "wpa ctrl client path too long");
+    std::copy(client_path.begin(), client_path.end(), local.sun_path);
+    need(bind(sock.get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0, "cannot bind wpa ctrl client socket");
+    (void)chown(client_path.c_str(), 1010, 1010);
+    (void)chmod(client_path.c_str(), 0770);
+    sockaddr_un peer{};
+    peer.sun_family = AF_UNIX;
+    need(server_path.size() < sizeof(peer.sun_path), "wpa ctrl server path too long");
+    std::copy(server_path.begin(), server_path.end(), peer.sun_path);
+    const auto sent = sendto(sock.get(), cmd.data(), cmd.size(), 0, reinterpret_cast<sockaddr*>(&peer), sizeof(peer));
+    if (sent != static_cast<ssize_t>(cmd.size())) { unlink(client_path.c_str()); need(false, "cannot send wpa ctrl command"); }
+    pollfd pfd{sock.get(), POLLIN, 0};
+    const int ready = poll(&pfd, 1, 2000);
+    if (ready <= 0) { unlink(client_path.c_str()); need(false, "wpa ctrl reply timed out"); }
+    char buf[4096]{};
+    const auto n = recv(sock.get(), buf, sizeof(buf) - 1, 0);
+    unlink(client_path.c_str());
+    need(n > 0, "wpa ctrl reply failed");
+    return std::string(buf, static_cast<size_t>(n));
+}
 using Clock = std::chrono::steady_clock;
 std::string run(std::vector<std::string> args, std::chrono::milliseconds timeout = 3s) {
     ChildOptions options; options.argv = std::move(args);
@@ -134,7 +214,11 @@ public:
     ~Wifi() override { try { stop(); } catch (...) {} }
     void prepare() {
         auto config = file(config_path);
-        need(android_wifi_config_matches(config, plan_["ssid"].asString()), "persisted network changed before handoff");
+        std::string extra_block;
+        if (!android_wifi_config_matches(config, plan_["ssid"].asString())) {
+            extra_block = build_network_block_from_store(file(wifi_store_path), plan_["ssid"].asString());
+            need(!extra_block.empty(), "persisted network not found in supplicant config or WifiConfigStore");
+        }
         char path[] = "/data/local/tmp/droidvm-wifi-XXXXXX";
         need(mkdtemp(path) != nullptr, "cannot create session directory");
         directory_ = path;
@@ -147,7 +231,7 @@ public:
         std::istringstream lines(config); std::string copy;
         for (std::string line; std::getline(lines, line);)
             if (!trim(line).starts_with("update_config=")) copy += line + "\n";
-        copy += "\nupdate_config=0\n";
+        copy += "\nupdate_config=0\n" + extra_block;
         create(directory_ + "/supplicant.conf", copy, 0400, true);
         create(directory_ + "/dhcp.sh", "#!/system/bin/sh\n"
             "cd \"${0%/*}\" || exit 1\n"
@@ -228,13 +312,24 @@ private:
         return std::make_unique<Child>(options);
     }
     std::string cli(const std::string& command, const std::string& value = {}) {
-        std::vector<std::string> args{cli_path, "-p", directory_ + "/control", "-i", iface(), command};
-        if (!value.empty()) args.push_back(value);
-        return run(std::move(args));
+        if (access(cli_path, X_OK) == 0) {
+            std::vector<std::string> args{cli_path, "-p", directory_ + "/control", "-i", iface(), command};
+            if (!value.empty()) args.push_back(value);
+            return run(std::move(args));
+        }
+        std::string wire = command;
+        for (char& c : wire) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (!value.empty()) wire += " " + value;
+        return wpa_ctrl_command(directory_ + "/control", iface(), wire);
     }
     void verify_link() {
-        const auto link = run({"/system/bin/iw", "dev", iface(), "link"});
-        need(link.starts_with("Connected to ") && field(link, "SSID:") == plan_["ssid"].asString(), "not associated to the original network");
+        if (access(iw_path, X_OK) == 0) {
+            const auto link = run({iw_path, "dev", iface(), "link"});
+            need(link.starts_with("Connected to ") && field(link, "SSID:") == plan_["ssid"].asString(), "not associated to the original network");
+        } else {
+            const auto st = cli("status");
+            need(field(st, "wpa_state=") == "COMPLETED" && field(st, "ssid=") == plan_["ssid"].asString(), "not associated to the original network");
+        }
         const auto addresses = run({"/system/bin/ip", "-4", "-o", "addr", "show", "dev", iface()});
         need(addresses.find("inet " + plan_["cidr"].asString() + " ") != std::string::npos, "retained IPv4 address disappeared");
     }
@@ -272,16 +367,30 @@ Json::Value android_wifi_plan() {
     }
     closedir(directory);
     Json::Value plan;
-    for (const auto& iface : interfaces) {
-        const auto link = run({"/system/bin/iw", "dev", iface, "link"});
-        if (!link.starts_with("Connected to ")) continue;
-        need(plan.isNull(), "multiple associated Wi-Fi interfaces are unsupported");
-        plan["interface"] = iface; plan["ssid"] = field(link, "SSID:");
+    if (access(iw_path, X_OK) == 0) {
+        for (const auto& iface : interfaces) {
+            const auto link = run({iw_path, "dev", iface, "link"});
+            if (!link.starts_with("Connected to ")) continue;
+            need(plan.isNull(), "multiple associated Wi-Fi interfaces are unsupported");
+            plan["interface"] = iface; plan["ssid"] = field(link, "SSID:");
+        }
+    } else if (!interfaces.empty()) {
+        const auto status = run({"/system/bin/cmd", "wifi", "status"});
+        const auto connected = field(status, "Wifi is connected to ");
+        if (!connected.empty()) {
+            const auto ssid = strip_quotes(connected);
+            std::string iface = interfaces.front();
+            if (std::find(interfaces.begin(), interfaces.end(), "wlan0") != interfaces.end()) iface = "wlan0";
+            plan["interface"] = iface; plan["ssid"] = ssid;
+        }
     }
     if (plan.isNull()) return plan;
-    need(access(supplicant_path, X_OK) == 0 && access(cli_path, X_OK) == 0, "vendor supplicant/control tool unavailable");
+    need(access(supplicant_path, X_OK) == 0, "vendor supplicant unavailable");
     need(property("init.svc.wpa_supplicant") == "running", "unrecognized framework supplicant service");
-    need(android_wifi_config_matches(file(config_path), plan["ssid"].asString()), "saved supplicant config must contain only the currently associated network");
+    if (!android_wifi_config_matches(file(config_path), plan["ssid"].asString())) {
+        need(!build_network_block_from_store(file(wifi_store_path), plan["ssid"].asString()).empty(),
+             "saved network not found in supplicant config or WifiConfigStore");
+    }
     const auto iface = plan["interface"].asString();
     const auto addresses = run({"/system/bin/ip", "-4", "-o", "addr", "show", "dev", iface});
     const auto inet = addresses.find(" inet ");

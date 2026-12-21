@@ -23,6 +23,8 @@ std::string system_property(const char* name);
 // First evdev node reporting multi-touch absolute axes (the panel digitizer),
 // in event-number order; nullopt when none is readable. Does not grab it.
 std::optional<std::string> host_touchscreen(const std::string& directory = "/dev/input");
+// Key-only hardware button evdev nodes (Volume Up/Down, Power) for KMS forwarding.
+std::vector<std::string> host_key_devices(const std::string& directory = "/dev/input");
 // The VM trackpad's side in its units, from the built-in display's real size;
 // asked once per daemon.
 int64_t trackpad_side_units();

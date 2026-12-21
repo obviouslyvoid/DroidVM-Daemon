@@ -57,8 +57,16 @@ std::string data_dir(const HostFacts& host) {
     return host.data_dir.empty() ? std::string("/data/data/" DROIDVM_PACKAGE_NAME) : host.data_dir;
 }
 std::string optimized_path(std::string path, const HostFacts& host) {
-    constexpr std::string_view prefix = "/storage/emulated/";
-    if (host.optimize_sdcard && path.starts_with(prefix)) return "/data/media/" + path.substr(prefix.size());
+    if (!host.optimize_sdcard) return path;
+    constexpr std::string_view storage_prefix = "/storage/emulated/";
+    if (path.starts_with(storage_prefix)) return "/data/media/" + path.substr(storage_prefix.size());
+    constexpr std::string_view sdcard_prefix = "/sdcard/";
+    if (path.starts_with(sdcard_prefix)) return "/data/media/0/" + path.substr(sdcard_prefix.size());
+    constexpr std::string_view mnt_user_prefix = "/mnt/user/";
+    if (path.starts_with(mnt_user_prefix)) {
+        const auto emulated = path.find("/emulated/");
+        if (emulated != std::string::npos) return "/data/media/" + path.substr(emulated + 10);
+    }
     return path;
 }
 std::string qemu_option_value(const std::string& value) {

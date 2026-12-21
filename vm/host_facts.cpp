@@ -168,6 +168,33 @@ std::optional<std::string> host_touchscreen(const std::string& directory) {
     }
     return std::nullopt;
 }
+std::vector<std::string> host_key_devices(const std::string& directory) {
+    std::vector<std::string> names, result;
+    if (DIR* dir = opendir(directory.c_str())) {
+        while (auto* entry = readdir(dir)) names.emplace_back(entry->d_name);
+        closedir(dir);
+    } else return result;
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        const auto number = [](const std::string& name) { return name.size() > 5 ? java_int(name.substr(5)).value_or(INT_MAX) : INT_MAX; };
+        return number(a) < number(b);
+    });
+    for (const auto& node : names) {
+        if (!node.starts_with("event")) continue;
+        const auto path = directory + "/" + node;
+        const int raw = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (raw < 0) continue;
+        unsigned long events[(EV_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {};
+        unsigned long keys[(KEY_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {};
+        const auto bit = [](const unsigned long* bits, unsigned index) { return (bits[index / (sizeof(long) * 8)] >> (index % (sizeof(long) * 8))) & 1u; };
+        const bool is_keys = ioctl(raw, EVIOCGBIT(0, sizeof(events)), events) >= 0 &&
+            bit(events, EV_KEY) && !bit(events, EV_ABS) && !bit(events, EV_REL) &&
+            ioctl(raw, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) >= 0 &&
+            (bit(keys, KEY_VOLUMEUP) || bit(keys, KEY_VOLUMEDOWN) || bit(keys, KEY_POWER));
+        close(raw);
+        if (is_keys) result.push_back(path);
+    }
+    return result;
+}
 HostFacts probe_host(const HostProbe& probe) {
     HostFacts host;
     const auto devices = probe_host_devices(data_dir);

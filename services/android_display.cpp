@@ -696,9 +696,11 @@ namespace {
 struct Lease final : vm::AndroidDisplayLease {
     std::shared_ptr<AndroidDisplayService::Impl> impl;
     explicit Lease(std::shared_ptr<AndroidDisplayService::Impl> owner) : impl(std::move(owner)) {}
-    void watch(int pid) override {
+    void watch(int pid, const std::string& crosvm_bin = {}, const std::string& control_socket = {}) override {
         std::lock_guard lock(impl->mutex);
-        if (impl->sentinel && impl->phase == AndroidDisplayService::Impl::Phase::stopped) impl->sentinel->send("watch " + std::to_string(pid));
+        if (impl->sentinel && impl->phase == AndroidDisplayService::Impl::Phase::stopped) {
+            impl->sentinel->send("watch " + std::to_string(pid) + "|" + crosvm_bin + "|" + control_socket);
+        }
     }
     ~Lease() override {
         std::lock_guard lock(impl->mutex);
@@ -991,20 +993,157 @@ void escape_cgroup() {
     try { write_small("/sys/fs/cgroup/cgroup.procs", std::to_string(getpid()) + "\n"); } catch (...) {}
     try { write_small("/proc/self/oom_score_adj", "-1000\n"); } catch (...) {}
 }
+// Reversible Exynos 2400 session performance manager (ported from oneos-perf.sh).
+// Releases Samsung SSRM's cpufreq_max_limit while One UI is suspended, switches vCPU clusters
+// (policy4/7/9) to schedutil with 500 us ramp, applies a battery-temperature ladder while leaving
+// kernel TMU thermal throttling untouched, and restores everything cleanly before One UI returns.
+class ExynosPerfSession {
+public:
+    void apply() {
+#ifdef __ANDROID__
+        if (active_) return;
+        struct stat st{};
+        if (stat("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", &st) != 0) return;
+        active_ = true;
+        saved_maps_ = trim(read_small("/proc/sys/vm/max_map_count").value_or(""));
+        saved_poll_ = trim(read_small("/sys/module/kvm/parameters/halt_poll_ns").value_or(""));
+        saved_shmem_ = extract_bracket(read_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled").value_or(""));
+        saved_siop_ = trim(read_small("/sys/class/power_supply/battery/siop_level").value_or(""));
+        try { write_small("/proc/sys/vm/max_map_count", "1048576\n"); } catch (...) {}
+        try { write_small("/sys/module/kvm/parameters/halt_poll_ns", "20000\n"); } catch (...) {}
+        try { write_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "advise\n"); } catch (...) {}
+        try { write_small("/proc/sys/vm/compact_memory", "1\n"); } catch (...) {}
+        level_ = 0;
+        lift(0, true);
+#endif
+    }
+    void tick() {
+#ifdef __ANDROID__
+        if (!active_) return;
+        int bt = 0;
+        if (const auto raw = trim(read_small("/sys/class/power_supply/battery/temp").value_or("")); !raw.empty()) {
+            try { bt = std::stoi(raw); } catch (...) {}
+        }
+        if (!saved_siop_.empty() && bt > 0) {
+            const char* want = bt >= 420 ? "0\n" : bt >= 400 ? "20\n" : bt >= 380 ? "50\n" : "100\n";
+            try { write_small("/sys/class/power_supply/battery/siop_level", want); } catch (...) {}
+        }
+        int next = level_;
+        if (bt >= 465) next = 3;
+        else if (bt >= 445) next = std::max(next, 2);
+        else if (bt >= 415) next = std::max(next, 1);
+        if (level_ == 3 && bt <= 450) next = 2;
+        if (level_ == 2 && bt <= 425) next = 1;
+        if (level_ == 1 && bt <= 395) next = 0;
+        level_ = next;
+        lift(level_, false);
+#endif
+    }
+    void restore() {
+#ifdef __ANDROID__
+        if (!active_) return;
+        active_ = false;
+        for (const char* p : {"policy0", "policy4", "policy7", "policy9"}) {
+            const std::string base = std::string("/sys/devices/system/cpu/cpufreq/") + p;
+            try { write_small(base + "/scaling_governor", "energy_aware\n"); } catch (...) {}
+            if (const auto mn = trim(read_small(base + "/cpuinfo_min_freq").value_or("")); !mn.empty())
+                try { write_small(base + "/scaling_min_freq", mn + "\n"); } catch (...) {}
+            if (const auto mx = trim(read_small(base + "/cpuinfo_max_freq").value_or("")); !mx.empty())
+                try { write_small(base + "/scaling_max_freq", mx + "\n"); } catch (...) {}
+        }
+        try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit", "-1\n"); } catch (...) {}
+        try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n"); } catch (...) {}
+        try { write_small("/sys/kernel/gpu/gpu_min_clock", "252000\n"); } catch (...) {}
+        try { write_small("/sys/kernel/gpu/gpu_max_clock", "1095000\n"); } catch (...) {}
+        if (!saved_maps_.empty()) try { write_small("/proc/sys/vm/max_map_count", saved_maps_ + "\n"); } catch (...) {}
+        if (!saved_poll_.empty()) try { write_small("/sys/module/kvm/parameters/halt_poll_ns", saved_poll_ + "\n"); } catch (...) {}
+        if (!saved_shmem_.empty()) try { write_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled", saved_shmem_ + "\n"); } catch (...) {}
+        if (!saved_siop_.empty()) try { write_small("/sys/class/power_supply/battery/siop_level", saved_siop_ + "\n"); } catch (...) {}
+#endif
+    }
+private:
+    bool active_ = false;
+    int level_ = 0;
+    std::string saved_maps_, saved_poll_, saved_shmem_, saved_siop_;
+    static std::string extract_bracket(const std::string& text) {
+        const auto a = text.find('['), b = text.find(']');
+        return (a != std::string::npos && b != std::string::npos && b > a + 1) ? text.substr(a + 1, b - a - 1) : std::string();
+    }
+    void lift(int lvl, bool reset_gpu_min) {
+        static constexpr const char* p4[4]  = {"2592000", "2304000", "2016000", "1632000"};
+        static constexpr const char* p7[4]  = {"2900000", "2592000", "2208000", "1824000"};
+        static constexpr const char* p9[4]  = {"3207000", "2784000", "2400000", "2016000"};
+        static constexpr const char* gpu[4] = {"1095000", "900000",  "700000",  "545000"};
+        const int idx = std::clamp(lvl, 0, 3);
+        try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n"); } catch (...) {}
+        try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit", "-1\n"); } catch (...) {}
+        const std::pair<const char*, const char*> clusters[] = {
+            {"policy0", nullptr}, {"policy4", p4[idx]}, {"policy7", p7[idx]}, {"policy9", p9[idx]}
+        };
+        for (const auto& [pol, cap] : clusters) {
+            const std::string base = std::string("/sys/devices/system/cpu/cpufreq/") + pol;
+            if (cap) {
+                if (const auto mn = trim(read_small(base + "/cpuinfo_min_freq").value_or("")); !mn.empty())
+                    try { write_small(base + "/scaling_min_freq", mn + "\n"); } catch (...) {}
+                try { write_small(base + "/scaling_governor", "schedutil\n"); } catch (...) {}
+                try { write_small(base + "/schedutil/rate_limit_us", "500\n"); } catch (...) {}
+                try { write_small(base + "/scaling_max_freq", std::string(cap) + "\n"); } catch (...) {}
+            } else if (const auto mx = trim(read_small(base + "/cpuinfo_max_freq").value_or("")); !mx.empty()) {
+                try { write_small(base + "/scaling_max_freq", mx + "\n"); } catch (...) {}
+            }
+        }
+        if (reset_gpu_min) try { write_small("/sys/kernel/gpu/gpu_min_clock", "252000\n"); } catch (...) {}
+        try { write_small("/sys/kernel/gpu/gpu_max_clock", std::string(gpu[idx]) + "\n"); } catch (...) {}
+    }
+};
 std::vector<Fd> open_volume_key_inputs() {
     std::vector<Fd> out;
 #ifdef __linux__
+    const auto bit = [](const unsigned long* bits, unsigned index) {
+        return (bits[index / (sizeof(long) * 8)] >> (index % (sizeof(long) * 8))) & 1u;
+    };
     for (int idx = 0; idx < 32; ++idx) {
-        const auto name = read_small("/sys/class/input/event" + std::to_string(idx) + "/device/name");
-        if (!name) continue;
-        const auto trimmed = trim(*name);
-        if (trimmed != "gpio_keys_flex" && trimmed != "gpio-keys" && trimmed != "gpio_keys") continue;
         const std::string dev = "/dev/input/event" + std::to_string(idx);
         Fd fd(open(dev.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-        if (fd.get() >= 0) out.push_back(std::move(fd));
+        if (fd.get() < 0) continue;
+        unsigned long evbits[(EV_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {};
+        unsigned long keybits[(KEY_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {};
+        if (ioctl(fd.get(), EVIOCGBIT(0, sizeof(evbits)), evbits) >= 0 && bit(evbits, EV_KEY) &&
+            ioctl(fd.get(), EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0 &&
+            (bit(keybits, KEY_VOLUMEUP) || bit(keybits, KEY_VOLUMEDOWN) || bit(keybits, KEY_POWER))) {
+            out.push_back(std::move(fd));
+        }
     }
 #endif
     return out;
+}
+std::string find_udc_name() {
+    DIR* dir = opendir("/sys/class/udc");
+    if (!dir) return {};
+    std::string out;
+    while (auto* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        out = entry->d_name;
+        break;
+    }
+    closedir(dir);
+    return out;
+}
+bool usb_partner_present() {
+    struct stat st{};
+    return stat("/sys/class/typec/port0/port0-partner", &st) == 0;
+}
+bool wait_pidfd_exit(int pidfd, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        pollfd ev{pidfd, POLLIN, 0};
+        const int rc = poll(&ev, 1, std::max(rem, 1));
+        if (rc < 0 && errno == EINTR) continue;
+        return rc > 0;
+    }
 }
 std::optional<int> read_battery_temp_deci_c() {
     const auto text = read_small("/sys/class/power_supply/battery/temp");
@@ -1026,6 +1165,7 @@ void spawn_usb_guard() {
     escape_cgroup();
     const int null_fd = open("/dev/null", O_RDWR);
     if (null_fd >= 0) { dup2(null_fd, 0); dup2(null_fd, 1); dup2(null_fd, 2); if (null_fd > 2) ::close(null_fd); }
+    for (int fd = 3; fd < 64; ++fd) ::close(fd);
     int elapsed = 0, bad = 0, step = 0;
     while (elapsed < 600) {
         const auto udc = trim(read_small("/config/usb_gadget/g1/UDC").value_or(""));
@@ -1239,12 +1379,21 @@ int android_display_sentinel_main() {
     bool vol_up_down = false, vol_down_down = false;
     std::optional<std::chrono::steady_clock::time_point> combo_since;
     Fd watched;
+    std::string watched_bin, watched_sock;
     std::string reason, input;
     const auto started = std::chrono::steady_clock::now();
     auto last_tick = started;
     unsigned link_down = 0;
+    unsigned usb_bad_ticks = 0, tsp_ticks = 0;
+    bool had_usb_partner = usb_partner_present();
+    const std::string udc_name = find_udc_name();
     bool wifi_started = false;
     bool stop_loop_armed = false;
+    ExynosPerfSession exynos_perf;
+    std::optional<std::chrono::steady_clock::time_point> power_since;
+    bool screen_blanked = false;
+    std::string saved_brightness;
+    ::unlink("/data/local/tmp/droidvm-kms-blank");
     while (reason.empty()) {
         std::vector<pollfd> events;
         events.push_back({daemon.get(), POLLIN, 0});
@@ -1265,6 +1414,48 @@ int android_display_sentinel_main() {
                 if (ev.type != EV_KEY) continue;
                 if (ev.code == KEY_VOLUMEUP) vol_up_down = (ev.value != 0);
                 else if (ev.code == KEY_VOLUMEDOWN) vol_down_down = (ev.value != 0);
+                else if (ev.code == KEY_POWER) {
+                    if (ev.value == 1 && !power_since) {
+                        power_since = std::chrono::steady_clock::now();
+                    } else if (ev.value == 0 && power_since) {
+                        const auto held = std::chrono::steady_clock::now() - *power_since;
+                        power_since.reset();
+                        if (held < 700ms) {
+                            std::string bl_path, bl_power_path;
+                            for (const char* p : brightness_paths) {
+                                if (::access(p, F_OK) == 0) {
+                                    bl_path = p;
+                                    const auto slash = bl_path.rfind('/');
+                                    if (slash != std::string::npos) bl_power_path = bl_path.substr(0, slash + 1) + "bl_power";
+                                    break;
+                                }
+                            }
+                            screen_blanked = !screen_blanked;
+                            if (screen_blanked) {
+                                try { write_small("/data/local/tmp/droidvm-kms-blank", "1\n"); } catch (...) {}
+                                if (!bl_path.empty()) {
+                                    const auto cur = trim(read_small(bl_path).value_or(""));
+                                    if (!cur.empty() && cur != "0") saved_brightness = cur;
+                                    try { write_small(bl_path, "0\n"); } catch (...) {}
+                                }
+                                if (!bl_power_path.empty()) {
+                                    try { write_small(bl_power_path, "4\n"); } catch (...) {}
+                                }
+                                try { write_small("/sys/class/sec/tsp/enabled", "0,0\n"); } catch (...) {}
+                            } else {
+                                ::unlink("/data/local/tmp/droidvm-kms-blank");
+                                if (!bl_power_path.empty()) {
+                                    try { write_small(bl_power_path, "0\n"); } catch (...) {}
+                                }
+                                const std::string level = saved_brightness.empty() ? "1200" : saved_brightness;
+                                if (!bl_path.empty()) {
+                                    try { write_small(bl_path, level + "\n"); } catch (...) {}
+                                }
+                                try { write_small("/sys/class/sec/tsp/enabled", "2,1\n"); } catch (...) {}
+                            }
+                        }
+                    }
+                }
             }
         }
         if (plan.vol_combo_seconds > 0) {
@@ -1285,10 +1476,53 @@ int android_display_sentinel_main() {
             try { if (watchdog) watchdog->kick(watchdog_kick_seconds); }
             catch (const std::exception& error) { reason = std::string("watchdog: ") + error.what(); break; }
             if (plan.stop_zygote && stop_loop_armed) {
+                exynos_perf.tick();
                 for (const char* s : {"zygote", "zygote_secondary"}) {
                     if (io.property(svc(s)) == "running") {
                         try { io.set_property("ctl.stop", s); } catch (...) {}
                     }
+                }
+#ifdef __ANDROID__
+                // Keep USB gadget (ADB / USB-C) alive across cable unplug/replug while zygote is stopped.
+                const bool has_partner = usb_partner_present();
+                const bool replugged = has_partner && !had_usb_partner;
+                had_usb_partner = has_partner;
+                struct stat udc_st{};
+                if (stat("/config/usb_gadget/g1/UDC", &udc_st) == 0) {
+                    const auto udc = trim(read_small("/config/usb_gadget/g1/UDC").value_or(""));
+                    const auto udc_state = udc_name.empty()
+                        ? std::string("configured")
+                        : trim(read_small("/sys/class/udc/" + udc_name + "/state").value_or(""));
+                    const auto cfg = property_get("sys.usb.config");
+                    const auto st = property_get("sys.usb.state");
+                    // While zygote is stopped, MediaProvider (ffs.mtp) is dead, so switch once
+                    // to pure "adb" (ffs.adb only, zero zygote dependency). On cable replug,
+                    // pure "adb" re-enumerates on its own — do NOT reset it mid-handshake.
+                    // Only intervene if cable is attached and UDC stays non-configured >= 8 s.
+                    const bool healthy = !udc.empty() && cfg == "adb" && st == "adb" &&
+                        (!has_partner || udc_state == "configured");
+                    if (healthy) {
+                        usb_bad_ticks = 0;
+                    } else if (cfg != "adb") {
+                        try { property_set("sys.usb.config", "none"); } catch (...) {}
+                        std::this_thread::sleep_for(500ms);
+                        try { property_set("sys.usb.config", "adb"); } catch (...) {}
+                        usb_bad_ticks = 0;
+                    } else if (has_partner && ++usb_bad_ticks >= 4) {
+                        try { property_set("sys.usb.config", "none"); } catch (...) {}
+                        std::this_thread::sleep_for(500ms);
+                        try { property_set("sys.usb.config", "adb"); } catch (...) {}
+                        usb_bad_ticks = 0;
+                    }
+                    (void)replugged;
+                }
+#endif
+            }
+            if (watched.get() >= 0 && plan.pkvm_safe_stop && !screen_blanked) {
+                // Periodically re-assert Synaptics touch IC display-on state while KMS owns the panel.
+                if (++tsp_ticks >= 2) {
+                    tsp_ticks = 0;
+                    try { write_small("/sys/class/sec/tsp/enabled", "2,1\n"); } catch (...) {}
                 }
             }
             if (plan.thermal_limit_deci_c > 0) {
@@ -1318,7 +1552,10 @@ int android_display_sentinel_main() {
                 const auto command = input.substr(0, newline);
                 input.erase(0, newline + 1);
                 if (command == "restore") reason = "requested";
-                else if (command == "zygote-stopped") stop_loop_armed = true;
+                else if (command == "zygote-stopped") {
+                    stop_loop_armed = true;
+                    exynos_perf.apply();
+                }
                 else if (command == "start-wifi") {
                     try {
                         if (!wifi || wifi_started) throw std::runtime_error("invalid Wi-Fi handoff request");
@@ -1328,36 +1565,54 @@ int android_display_sentinel_main() {
                         say(std::string("wifi-failed ") + error.what()); reason = "Wi-Fi handoff failed";
                     }
                 }
-                else if (command == "unwatch") watched = Fd();
+                else if (command == "unwatch") { watched = Fd(); watched_bin.clear(); watched_sock.clear(); }
                 else if (command.starts_with("watch ")) {
-                    try { watched = Fd(static_cast<int>(syscall(SYS_pidfd_open, std::stoi(command.substr(6)), 0))); } catch (...) { watched = Fd(); }
+                    const auto payload = command.substr(6);
+                    const auto p1 = payload.find('|');
+                    const auto p2 = p1 == std::string::npos ? std::string::npos : payload.find('|', p1 + 1);
+                    const auto pid_str = p1 == std::string::npos ? payload : payload.substr(0, p1);
+                    watched_bin = (p1 != std::string::npos && p2 != std::string::npos) ? payload.substr(p1 + 1, p2 - p1 - 1) : std::string();
+                    watched_sock = (p2 != std::string::npos) ? payload.substr(p2 + 1) : std::string();
+                    try { watched = Fd(static_cast<int>(syscall(SYS_pidfd_open, std::stoi(pid_str), 0))); } catch (...) { watched = Fd(); }
                 }
             }
         }
     }
     say("progress " + reason);
+    ::unlink("/data/local/tmp/droidvm-kms-blank");
+    exynos_perf.restore();
     if (watched.get() >= 0) {
         // crosvm holds DRM master; the HAL cannot come back while it lives.
         // Under pKVM (Exynos), NEVER send SIGKILL to crosvm (causes spinlock hard lockup).
+        // Prefer `crosvm stop <socket>` first for clean immediate VM teardown.
         say("progress stop-vm");
-        syscall(SYS_pidfd_send_signal, watched.get(), SIGTERM, nullptr, 0);
-        pollfd exit_event{watched.get(), POLLIN, 0};
-        const int wait_ms = plan.pkvm_safe_stop ? 25000 : 5000;
-        int waited = 0;
-        while (waited == 0) {
-            waited = poll(&exit_event, 1, wait_ms);
-            if (waited < 0 && errno == EINTR) waited = 0;
+        bool exited = false;
+#ifdef __ANDROID__
+        if (!watched_bin.empty() && !watched_sock.empty()) {
+            try {
+                ChildOptions opts;
+                opts.argv = {watched_bin, "stop", watched_sock};
+                Child stop_cmd(opts);
+                (void)stop_cmd.communicate({}, 1500ms, 4096);
+            } catch (...) {}
+            exited = wait_pidfd_exit(watched.get(), 1500);
         }
-        if (waited == 0 && !plan.pkvm_safe_stop) {
+#endif
+        if (!exited) {
+            syscall(SYS_pidfd_send_signal, watched.get(), SIGTERM, nullptr, 0);
+            exited = wait_pidfd_exit(watched.get(), plan.pkvm_safe_stop ? 10000 : 5000);
+        }
+        if (!exited && !plan.pkvm_safe_stop) {
             say("progress kill-vm");
             syscall(SYS_pidfd_send_signal, watched.get(), SIGKILL, nullptr, 0);
-            while (poll(&exit_event, 1, 10000) < 0 && errno == EINTR) {}
+            (void)wait_pidfd_exit(watched.get(), 10000);
         }
         watched = Fd();
     }
     int status = 0;
     try { android_display_restore(io, plan, watchdog.get(), [&](const std::string& phase) { say("progress " + phase); }, wifi.get()); }
     catch (const std::exception& error) { say(std::string("failed ") + error.what()); status = 1; }
+    locks.clear();
     if (plan.stop_zygote) spawn_usb_guard();
     try { if (watchdog) watchdog->restore(); } catch (const std::exception& error) { if (status == 0) { say(std::string("failed watchdog restore: ") + error.what()); status = 1; } }
     if (status == 0) say("restored");

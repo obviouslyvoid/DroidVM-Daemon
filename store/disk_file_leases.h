@@ -35,7 +35,7 @@ public:
         void sync_writes() const;
     private:
         friend class DiskFileLeases;
-        struct File { std::string path; Fd fd; bool write = false; };
+        struct File { std::string path; std::string resolved_path; Fd fd; bool write = false; };
         Lease(std::shared_ptr<State> state, std::map<std::string, bool> keys, std::vector<File> files);
         std::shared_ptr<State> state_;
         std::map<std::string, bool> keys_;

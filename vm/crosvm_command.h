@@ -150,6 +150,8 @@ struct CrosvmRun {
     // KMS exporter: the host touch node crosvm grabs directly (evdev). Resolved
     // by the launcher; absent means the screen gets no touch input at all.
     std::optional<std::string> kms_touch_device;
+    // KMS exporter: key-only hardware button nodes (Vol+/Vol-/Power) forwarded without grab.
+    std::vector<std::string> kms_key_devices;
     // The read end of the VM's GNSS port (GnssPort): a VIRTIO_GNSS row's
     // named virtio-console port takes its input from it. Absent: no receiver.
     std::optional<int> gnss_input_fd;

@@ -10,8 +10,9 @@ namespace droidvm::vm {
 class AndroidDisplayLease {
 public:
     virtual ~AndroidDisplayLease() = default;
-    // The VMM pid the sentinel kills before any forced restoration.
-    virtual void watch(int pid) = 0;
+    // The VMM pid (and optional crosvm binary + control socket for graceful pKVM stop)
+    // that the sentinel stops before any forced restoration.
+    virtual void watch(int pid, const std::string& crosvm_bin = {}, const std::string& control_socket = {}) = 0;
 };
 class AndroidDisplayControl {
 public:

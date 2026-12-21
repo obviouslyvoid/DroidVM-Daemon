@@ -4,9 +4,36 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <optional>
 #include <sys/stat.h>
 
 namespace droidvm::config {
+namespace {
+// On Android, /storage/emulated/<user>/... and /mnt/user/<user>/emulated/<user>/...
+// are MediaProvider FUSE mounts that disappear when zygote is stopped for KMS/One UI suspend.
+// Resolve them to the underlying /data/media/<user>/... ext4/f2fs path when accessible so
+// leased disk inodes survive zygote stop and avoid FUSE overhead.
+std::string resolve_disk_path(const std::string& path) {
+#ifdef __ANDROID__
+    auto try_media = [](const std::string& candidate) -> std::optional<std::string> {
+        struct stat st{};
+        if (stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return candidate;
+        return std::nullopt;
+    };
+    if (path.starts_with("/storage/emulated/")) {
+        if (auto r = try_media("/data/media/" + path.substr(18))) return *r;
+    } else if (path.starts_with("/sdcard/")) {
+        if (auto r = try_media("/data/media/0/" + path.substr(8))) return *r;
+    } else if (path.starts_with("/mnt/user/")) {
+        const auto emulated = path.find("/emulated/");
+        if (emulated != std::string::npos) {
+            if (auto r = try_media("/data/media/" + path.substr(emulated + 10))) return *r;
+        }
+    }
+#endif
+    return path;
+}
+}
 struct DiskFileLeases::State {
     struct Use { size_t readers = 0; bool writer = false; };
     std::mutex mutex;
@@ -27,8 +54,9 @@ DiskFileLeases::Lease::~Lease() {
 }
 void DiskFileLeases::Lease::verify() const {
     for (const auto& file : files_) {
+        const auto& stat_path = file.resolved_path.empty() ? file.path : file.resolved_path;
         struct stat held{}, current{};
-        if (fstat(file.fd.get(), &held) != 0 || stat(file.path.c_str(), &current) != 0
+        if (fstat(file.fd.get(), &held) != 0 || stat(stat_path.c_str(), &current) != 0
                 || !S_ISREG(current.st_mode) || held.st_dev != current.st_dev || held.st_ino != current.st_ino)
             throw ServiceError(ErrorCode::conflict, "Disk file changed after lease admission");
     }
@@ -83,7 +111,8 @@ std::shared_ptr<DiskFileLeases::Lease> DiskFileLeases::acquire(const std::vector
     }
     std::vector<Lease::File> files;
     for (const auto& [path, write] : paths) {
-        Fd file(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+        const auto backing_path = resolve_disk_path(path);
+        Fd file(open(backing_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
         struct stat identity{};
         if (file.get() < 0 || fstat(file.get(), &identity) != 0 || !S_ISREG(identity.st_mode))
             throw ServiceError(ErrorCode::io_error, "Cannot open a regular disk file for lease admission");
@@ -99,11 +128,11 @@ std::shared_ptr<DiskFileLeases::Lease> DiskFileLeases::acquire(const std::vector
         inodes[inode] = write;
         keys[inode] = write;
         keys["path:" + path] = keys["path:" + path] || write;
-        std::unique_ptr<char, decltype(&std::free)> resolved(realpath(path.c_str(), nullptr), &std::free);
+        std::unique_ptr<char, decltype(&std::free)> resolved(realpath(backing_path.c_str(), nullptr), &std::free);
         if (!resolved) throw ServiceError(ErrorCode::io_error, "Cannot resolve disk file path");
         const std::string canonical_key = "path:" + std::string(resolved.get());
         keys[canonical_key] = keys[canonical_key] || write;
-        files.push_back({path, std::move(file), write});
+        files.push_back({path, backing_path, std::move(file), write});
     }
     // Allocate before publishing any use so allocation failure cannot leak reservations.
     auto lease = std::shared_ptr<Lease>(new Lease({}, std::move(keys), std::move(files)));

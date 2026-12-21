@@ -729,6 +729,10 @@ void VmRuntime::run() {
             const bool default_stop_zygote = (access("/sys/module/sgpu", F_OK) == 0);
             const bool stop_zygote = config::boolean(config, "kms_stop_zygote", default_stop_zygote);
             auto lease = context_.android_display->acquire(id_, config::string(config, "name"), stop_zygote);
+            if (default_stop_zygote) {
+                // Wake Samsung Synaptics touch IC after Android display takeover.
+                write_quiet("/sys/class/sec/tsp/enabled", "2,1");
+            }
             std::lock_guard lock(state_mutex_);
             android_display_ = std::move(lease);
         }
@@ -994,6 +998,7 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         if (android_display_) {
             run.kms_touch_device = host_touchscreen();
             if (!run.kms_touch_device) context_.warn("VM " + id_ + ": no host touchscreen found; the KMS screen starts without touch");
+            run.kms_key_devices = host_key_devices();
         }
     }
     const auto command = crosvm_command(config, run, plan, host);
@@ -1033,7 +1038,11 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         std::lock_guard lock(state_mutex_);
         vnc_endpoints_ = command.vnc_endpoints;
         webrtc_endpoints_ = command.webrtc_endpoints;
-        if (android_display_ && pid_ > 0) android_display_->watch(static_cast<int>(pid_));
+        if (android_display_ && pid_ > 0) {
+            const std::string bin = command.argv.empty() ? std::string() : command.argv[0];
+            const std::string sock = control_socket_.value_or(std::string());
+            android_display_->watch(static_cast<int>(pid_), bin, sock);
+        }
     }
     return true;
 }

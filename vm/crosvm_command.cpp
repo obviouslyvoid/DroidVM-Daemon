@@ -256,7 +256,7 @@ void cpu_placement(const Json::Value& item, const HostFacts& host, std::vector<s
     // CpuPlacementPlan.of: with no affinity of its own, cpu_pin_auto still pins
     // one core per vCPU, chosen on this phone; capacity, clusters and the
     // virtual cpufreq then follow as for any pinned VM.
-    if (affinity.empty() && boolean(item, "cpu_pin_auto", false))
+    if (affinity.empty() && boolean(item, "cpu_pin_auto", access("/sys/module/sgpu", F_OK) == 0))
         affinity = auto_affinity(std::max<int64_t>(integer(item, "cpu_count", 1), 1), host.cpu_cores);
     if (affinity.empty()) return;
     std::map<int32_t, int64_t> capacity;
@@ -690,14 +690,15 @@ struct Builder {
                     // Static PCI BAR memfd size: power-of-two MiB clamped to [128 MiB, 1 GiB].
                     const int64_t req_mb = std::clamp<int64_t>(integer(item, "gpu_venus_pool_mb", 512), 128, 1024);
                     const uint64_t bar_bytes = std::bit_ceil(static_cast<uint64_t>(req_mb)) * 1024ULL * 1024ULL;
-                    // Expose virgl2 alongside venus so untouched Linux guests get hardware
-                    // OpenGL/GLES (GNOME/Mutter/KDE) out of the box alongside Vulkan 1.4 Venus.
-                    arg += ",context-types=virgl2:venus,vulkan=true,egl=true,gles=true,udmabuf=false,pci-bar-size=" +
+                    // Pure Venus on the selected host Vulkan ICD (guests use Mesa Zink for GL).
+                    arg += ",context-types=venus,vulkan=true,egl=false,gles=false,udmabuf=false,pci-bar-size=" +
                         decimal(static_cast<int64_t>(bar_bytes));
                 } else {
                     arg += std::string(",context-types=") + (xring_o1() ? "virgl2:venus" : "venus") +
                         ",vulkan=true,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
                 }
+            } else if (gpu_mode(item) == "OPENGL" && xclipse()) {
+                arg += ",context-types=virgl2,vulkan=false,egl=true,gles=true,udmabuf=false";
             } else {
                 arg += ",vulkan=" + java_bool(api == "VULKAN");
                 if (api == "EGL") arg += ",egl=true";
@@ -748,8 +749,10 @@ struct Builder {
             if (exporter == "KMS") {
                 // takeover=external: the daemon already owns the panel; crosvm only
                 // verifies DRM master and never touches Android services itself.
-                const auto card = string(*screen.item, "kms_card", kms_card_default);
-                const auto planes = lower(java_enum(*screen.item, "kms_planes", "SPLIT", kms_planes));
+                // On Exynos/Xclipse, /dev/dri/card0 is render-only sgpu and /dev/dri/card1 is exynos-drm.
+                const bool sgpu = xclipse();
+                const auto card = string(*screen.item, "kms_card", sgpu ? "/dev/dri/card1" : kms_card_default);
+                const auto planes = lower(java_enum(*screen.item, "kms_planes", sgpu ? "SINGLE" : "SPLIT", kms_planes));
                 args.push_back("--kms-display");
                 args.push_back("card=" + crosvm_option_value(card) + ",screen=" + screen.id + ",takeover=external,planes=" + planes);
             } else if (exporter == "NATIVE") {
@@ -782,12 +785,28 @@ struct Builder {
     // node (EVIOCGRAB) because Android's input stack is frozen while it owns the
     // panel. No socket exists for it, so the UI bridge has nothing to feed.
     void kms_inputs(const Screen& screen) {
-        if (!screen.input_enabled() || !run.kms_touch_device) return;
-        auto arg = "evdev[path=" + crosvm_option_value(*run.kms_touch_device);
-        const auto width = integer(*screen.item, "kms_touch_width_mm", 0), height = integer(*screen.item, "kms_touch_height_mm", 0);
-        if (width > 0 && height > 0) arg += ",width-mm=" + decimal(width) + ",height-mm=" + decimal(height);
-        args.push_back("--input");
-        args.push_back(arg + "]");
+        if (screen.input_enabled() && run.kms_touch_device) {
+            auto arg = "evdev[path=" + crosvm_option_value(*run.kms_touch_device);
+            auto width = integer(*screen.item, "kms_touch_width_mm", 0);
+            auto height = integer(*screen.item, "kms_touch_height_mm", 0);
+            if (width <= 0 || height <= 0) {
+                const auto px_w = integer(*screen.item, "width", 0);
+                const auto px_h = integer(*screen.item, "height", 0);
+                const auto dpi_h = integer(*screen.item, "dpi_h", 0);
+                const auto dpi_v = integer(*screen.item, "dpi_v", 0);
+                if (px_w > 0 && px_h > 0 && dpi_h > 0 && dpi_v > 0) {
+                    width = std::max<int64_t>(1, (px_w * 254 + dpi_h * 5) / (dpi_h * 10));
+                    height = std::max<int64_t>(1, (px_h * 254 + dpi_v * 5) / (dpi_v * 10));
+                }
+            }
+            if (width > 0 && height > 0) arg += ",width-mm=" + decimal(width) + ",height-mm=" + decimal(height);
+            args.push_back("--input");
+            args.push_back(arg + "]");
+        }
+        for (const auto& key_dev : run.kms_key_devices) {
+            args.push_back("--input");
+            args.push_back("evdev[path=" + crosvm_option_value(key_dev) + "]");
+        }
     }
     void inputs(CrosvmLaunch& launch) {
         for (const auto& screen : screens_of(item)) {
@@ -971,6 +990,17 @@ struct Builder {
     std::string sound_config(const std::vector<const Json::Value*>& endpoints, const Json::Value& peripheral, bool& stripped) const {
         std::vector<const Json::Value*> outputs, inputs;
         for (const auto* endpoint : endpoints) (java_enum(*endpoint, "mode", "SPEAKER", sound_modes) == "MICROPHONE" ? inputs : outputs).push_back(endpoint);
+        const bool kms_no_zygote = crosvm_kms_screen(item) && boolean(item, "kms_stop_zygote", xclipse());
+        if (kms_no_zygote) {
+            // While zygote/system_server is stopped, AAudio capture (mic) blocks for ~42 s,
+            // whereas AAudio playback (speaker) works without system_server.
+            if (outputs.empty()) {
+                return "backend=null,capture=false,num_output_devices=0,num_input_devices=0";
+            }
+            return "backend=aaudio,capture=false,num_output_devices=" +
+                decimal(static_cast<int64_t>(outputs.size())) + ",num_input_devices=0" +
+                ",underrun=" + lower(java_enum(peripheral, "underrun", "SILENCE", sound_underruns));
+        }
         std::string cfg = host.viosnd_dump_exists ? "backend=file" : "backend=aaudio";
         if (host.viosnd_dump_exists) cfg += ",playback_path=/data/data/cn.classfun.droidvm/cache,playback_size=4194304";
         cfg += ",capture=" + java_bool(!inputs.empty());
@@ -1396,6 +1426,8 @@ struct Builder {
                 } else {
                     launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
                 }
+            } else if (is_xclipse) {
+                env.emplace_back("VKR_DISABLE_UDMABUF", "1");
             }
         }
         // virtio-media imports guest-owned buffers out of media_guest through
