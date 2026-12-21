@@ -702,7 +702,9 @@ struct Builder {
                     const int64_t req_mb = std::clamp<int64_t>(integer(item, "gpu_venus_pool_mb", 512), 128, 1024);
                     const uint64_t bar_bytes = std::bit_ceil(static_cast<uint64_t>(req_mb)) * 1024ULL * 1024ULL;
                     // Pure Venus on the selected host Vulkan ICD (guests use Mesa Zink for GL).
-                    arg += ",context-types=venus,vulkan=true,egl=false,gles=false,udmabuf=false,pci-bar-size=" +
+                    // virglrenderer still requires egl=true,gles=true for internal init even when
+                    // only the venus capset is exposed to the guest.
+                    arg += ",context-types=venus,vulkan=true,egl=true,gles=true,udmabuf=false,pci-bar-size=" +
                         decimal(static_cast<int64_t>(bar_bytes));
                 } else {
                     arg += std::string(",context-types=") + (xring_o1() ? "virgl2:venus" : "venus") +
