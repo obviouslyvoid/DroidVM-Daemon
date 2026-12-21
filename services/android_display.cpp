@@ -1421,7 +1421,14 @@ int android_display_sentinel_main() {
                             }
                             screen_blanked = !screen_blanked;
                             if (screen_blanked) {
-                                try { write_small("/data/local/tmp/droidvm-kms-blank", "1\n"); } catch (...) {}
+                                {
+                                    const int bfd = open("/data/local/tmp/droidvm-kms-blank", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+                                    if (bfd >= 0) {
+                                        const char one[] = "1\n";
+                                        (void)write(bfd, one, sizeof(one) - 1);
+                                        close(bfd);
+                                    }
+                                }
                                 if (!bl_path.empty()) {
                                     const auto cur = trim(read_small(bl_path).value_or(""));
                                     if (!cur.empty() && cur != "0") saved_brightness = cur;

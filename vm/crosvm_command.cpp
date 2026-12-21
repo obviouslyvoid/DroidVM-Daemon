@@ -309,10 +309,10 @@ void cpu_placement(const Json::Value& item, const HostFacts& host, std::vector<s
             args.push_back(compact_ranges(cluster));
         }
     }
-    // Per-vCPU performance requests: each vCPU gets a window of crosvm's virtual
-    // cpufreq device, and a guest request becomes that vCPU thread's
-    // utilization clamp. Default on, but only where crosvm would not panic.
-    if (boolean(item, "cpu_perf_requests", true) &&
+    // Per-vCPU performance requests: skipped on Exynos/KVM where --virt-cpufreq-upstream
+    // emits OPP DT nodes without a clocks property (causing cpufreq-dt probe failures in
+    // stock Linux guests) while host EAS already scales vCPU frequencies natively.
+    if (!(host.has_sgpu.has_value() && *host.has_sgpu) && boolean(item, "cpu_perf_requests", true) &&
         perf_requests_fit(affinity, std::max<int64_t>(integer(item, "cpu_count", 1), 1), host))
         args.push_back("--virt-cpufreq-upstream");
 }
