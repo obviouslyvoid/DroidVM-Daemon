@@ -1567,7 +1567,12 @@ int android_display_sentinel_main() {
                     const auto pid_str = p1 == std::string::npos ? payload : payload.substr(0, p1);
                     watched_bin = (p1 != std::string::npos && p2 != std::string::npos) ? payload.substr(p1 + 1, p2 - p1 - 1) : std::string();
                     watched_sock = (p2 != std::string::npos) ? payload.substr(p2 + 1) : std::string();
-                    try { watched = Fd(static_cast<int>(syscall(SYS_pidfd_open, std::stoi(pid_str), 0))); } catch (...) { watched = Fd(); }
+                    try {
+                        const int vpid = std::stoi(pid_str);
+                        watched = Fd(static_cast<int>(syscall(SYS_pidfd_open, vpid, 0)));
+                        // Protect crosvm from Android lmkd / Linux OOM SIGKILL (pKVM hard-locks on SIGKILL).
+                        try { write_small("/proc/" + std::to_string(vpid) + "/oom_score_adj", "-1000\n"); } catch (...) {}
+                    } catch (...) { watched = Fd(); }
                 }
             }
         }

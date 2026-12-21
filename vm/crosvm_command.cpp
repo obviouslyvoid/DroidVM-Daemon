@@ -1477,6 +1477,7 @@ struct Builder {
         if (has_gpu_device(item)) {
             const auto prio = string(item, "gpu_rt_prio", "");
             if (!prio.empty() && run.gpu_cgroup_path) env.emplace_back("CROSVM_GPU_RT_PRIO", prio);
+            else if (is_xclipse && launch.kms && prio.empty()) env.emplace_back("CROSVM_GPU_RT_PRIO", "1");
         }
         // Held touch contacts need the 40 ms SYN_REPORT keepalive for Windows
         // long-press (crosvm 0863c89); it is opt-in on the crosvm side.
