@@ -618,6 +618,12 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
                         ready && ready->starts_with("wifi-failed ") ? ready->substr(12) : "independent Wi-Fi did not become ready");
                 }
             }
+            // Re-verify display composer did not respawn during zygote/Wi-Fi teardown so
+            // /dev/dri/card1 DRM master is guaranteed free for crosvm KMS.
+            if (io.property(svc(plan.composer_service)) != "stopped") {
+                set_progress("stop composer");
+                service(io, plan.composer_service, false);
+            }
         } catch (const std::exception& error) { fail(std::string("Android display stop failed, restoring: ") + error.what(), true); }
         std::lock_guard lock(mutex);
         phase = Phase::stopped; progress = "stopped";
@@ -993,10 +999,10 @@ void escape_cgroup() {
     try { write_small("/sys/fs/cgroup/cgroup.procs", std::to_string(getpid()) + "\n"); } catch (...) {}
     try { write_small("/proc/self/oom_score_adj", "-1000\n"); } catch (...) {}
 }
-// Reversible Exynos 2400 session performance manager (ported from oneos-perf.sh).
-// Releases Samsung SSRM's cpufreq_max_limit while One UI is suspended, switches vCPU clusters
-// (policy4/7/9) to schedutil with 500 us ramp, applies a battery-temperature ladder while leaving
-// kernel TMU thermal throttling untouched, and restores everything cleanly before One UI returns.
+// Reversible Exynos 2400 session performance manager.
+// Clears stale Samsung SSRM cpufreq_max_limit caps while One UI is suspended, keeps Samsung's
+// native energy_aware governor intact for thermal efficiency, applies a conservative battery
+// temperature ladder, and restores everything cleanly before One UI returns.
 class ExynosPerfSession {
 public:
     void apply() {
@@ -1008,13 +1014,12 @@ public:
         saved_maps_ = trim(read_small("/proc/sys/vm/max_map_count").value_or(""));
         saved_poll_ = trim(read_small("/sys/module/kvm/parameters/halt_poll_ns").value_or(""));
         saved_shmem_ = extract_bracket(read_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled").value_or(""));
-        saved_siop_ = trim(read_small("/sys/class/power_supply/battery/siop_level").value_or(""));
         try { write_small("/proc/sys/vm/max_map_count", "1048576\n"); } catch (...) {}
         try { write_small("/sys/module/kvm/parameters/halt_poll_ns", "20000\n"); } catch (...) {}
         try { write_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "advise\n"); } catch (...) {}
         try { write_small("/proc/sys/vm/compact_memory", "1\n"); } catch (...) {}
         level_ = 0;
-        lift(0, true);
+        lift(0);
 #endif
     }
     void tick() {
@@ -1024,10 +1029,6 @@ public:
         if (const auto raw = trim(read_small("/sys/class/power_supply/battery/temp").value_or("")); !raw.empty()) {
             try { bt = std::stoi(raw); } catch (...) {}
         }
-        if (!saved_siop_.empty() && bt > 0) {
-            const char* want = bt >= 420 ? "0\n" : bt >= 400 ? "20\n" : bt >= 380 ? "50\n" : "100\n";
-            try { write_small("/sys/class/power_supply/battery/siop_level", want); } catch (...) {}
-        }
         int next = level_;
         if (bt >= 465) next = 3;
         else if (bt >= 445) next = std::max(next, 2);
@@ -1035,8 +1036,10 @@ public:
         if (level_ == 3 && bt <= 450) next = 2;
         if (level_ == 2 && bt <= 425) next = 1;
         if (level_ == 1 && bt <= 395) next = 0;
-        level_ = next;
-        lift(level_, false);
+        if (next != level_) {
+            level_ = next;
+            lift(level_);
+        }
 #endif
     }
     void restore() {
@@ -1045,31 +1048,26 @@ public:
         active_ = false;
         for (const char* p : {"policy0", "policy4", "policy7", "policy9"}) {
             const std::string base = std::string("/sys/devices/system/cpu/cpufreq/") + p;
-            try { write_small(base + "/scaling_governor", "energy_aware\n"); } catch (...) {}
-            if (const auto mn = trim(read_small(base + "/cpuinfo_min_freq").value_or("")); !mn.empty())
-                try { write_small(base + "/scaling_min_freq", mn + "\n"); } catch (...) {}
             if (const auto mx = trim(read_small(base + "/cpuinfo_max_freq").value_or("")); !mx.empty())
                 try { write_small(base + "/scaling_max_freq", mx + "\n"); } catch (...) {}
         }
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit", "-1\n"); } catch (...) {}
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n"); } catch (...) {}
-        try { write_small("/sys/kernel/gpu/gpu_min_clock", "252000\n"); } catch (...) {}
         try { write_small("/sys/kernel/gpu/gpu_max_clock", "1095000\n"); } catch (...) {}
         if (!saved_maps_.empty()) try { write_small("/proc/sys/vm/max_map_count", saved_maps_ + "\n"); } catch (...) {}
         if (!saved_poll_.empty()) try { write_small("/sys/module/kvm/parameters/halt_poll_ns", saved_poll_ + "\n"); } catch (...) {}
         if (!saved_shmem_.empty()) try { write_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled", saved_shmem_ + "\n"); } catch (...) {}
-        if (!saved_siop_.empty()) try { write_small("/sys/class/power_supply/battery/siop_level", saved_siop_ + "\n"); } catch (...) {}
 #endif
     }
 private:
     bool active_ = false;
     int level_ = 0;
-    std::string saved_maps_, saved_poll_, saved_shmem_, saved_siop_;
+    std::string saved_maps_, saved_poll_, saved_shmem_;
     static std::string extract_bracket(const std::string& text) {
         const auto a = text.find('['), b = text.find(']');
         return (a != std::string::npos && b != std::string::npos && b > a + 1) ? text.substr(a + 1, b - a - 1) : std::string();
     }
-    void lift(int lvl, bool reset_gpu_min) {
+    void lift(int lvl) {
         static constexpr const char* p4[4]  = {"2592000", "2304000", "2016000", "1632000"};
         static constexpr const char* p7[4]  = {"2900000", "2592000", "2208000", "1824000"};
         static constexpr const char* p9[4]  = {"3207000", "2784000", "2400000", "2016000"};
@@ -1078,21 +1076,12 @@ private:
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n"); } catch (...) {}
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit", "-1\n"); } catch (...) {}
         const std::pair<const char*, const char*> clusters[] = {
-            {"policy0", nullptr}, {"policy4", p4[idx]}, {"policy7", p7[idx]}, {"policy9", p9[idx]}
+            {"policy4", p4[idx]}, {"policy7", p7[idx]}, {"policy9", p9[idx]}
         };
         for (const auto& [pol, cap] : clusters) {
             const std::string base = std::string("/sys/devices/system/cpu/cpufreq/") + pol;
-            if (cap) {
-                if (const auto mn = trim(read_small(base + "/cpuinfo_min_freq").value_or("")); !mn.empty())
-                    try { write_small(base + "/scaling_min_freq", mn + "\n"); } catch (...) {}
-                try { write_small(base + "/scaling_governor", "schedutil\n"); } catch (...) {}
-                try { write_small(base + "/schedutil/rate_limit_us", "500\n"); } catch (...) {}
-                try { write_small(base + "/scaling_max_freq", std::string(cap) + "\n"); } catch (...) {}
-            } else if (const auto mx = trim(read_small(base + "/cpuinfo_max_freq").value_or("")); !mx.empty()) {
-                try { write_small(base + "/scaling_max_freq", mx + "\n"); } catch (...) {}
-            }
+            try { write_small(base + "/scaling_max_freq", std::string(cap) + "\n"); } catch (...) {}
         }
-        if (reset_gpu_min) try { write_small("/sys/kernel/gpu/gpu_min_clock", "252000\n"); } catch (...) {}
         try { write_small("/sys/kernel/gpu/gpu_max_clock", std::string(gpu[idx]) + "\n"); } catch (...) {}
     }
 };
