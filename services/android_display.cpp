@@ -1003,6 +1003,7 @@ void escape_cgroup() {
 // Clears stale Samsung SSRM cpufreq_max_limit caps while One UI is suspended, keeps Samsung's
 // native energy_aware governor intact for thermal efficiency, applies a conservative battery
 // temperature ladder, and restores everything cleanly before One UI returns.
+// The clock ladder is only used on CPUs with the Exynos 2400's maximum frequencies.
 class ExynosPerfSession {
 public:
     void apply() {
@@ -1011,6 +1012,8 @@ public:
         struct stat st{};
         if (stat("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", &st) != 0) return;
         active_ = true;
+        clocks_ = is_exynos2400();
+        saved_gpu_ = trim(read_small(gpu_clock_path).value_or(""));
         saved_maps_ = trim(read_small("/proc/sys/vm/max_map_count").value_or(""));
         saved_poll_ = trim(read_small("/sys/module/kvm/parameters/halt_poll_ns").value_or(""));
         saved_shmem_ = extract_bracket(read_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled").value_or(""));
@@ -1044,14 +1047,14 @@ public:
 #ifdef __ANDROID__
         if (!active_) return;
         active_ = false;
-        for (const char* p : {"policy0", "policy4", "policy7", "policy9"}) {
+        if (clocks_) for (const char* p : {"policy0", "policy4", "policy7", "policy9"}) {
             const std::string base = std::string("/sys/devices/system/cpu/cpufreq/") + p;
             if (const auto mx = trim(read_small(base + "/cpuinfo_max_freq").value_or("")); !mx.empty())
                 try { write_small(base + "/scaling_max_freq", mx + "\n"); } catch (...) {}
         }
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit", "-1\n"); } catch (...) {}
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n"); } catch (...) {}
-        try { write_small("/sys/kernel/gpu/gpu_max_clock", "1095000\n"); } catch (...) {}
+        if (clocks_ && !saved_gpu_.empty()) try { write_small(gpu_clock_path, saved_gpu_ + "\n"); } catch (...) {}
         if (!saved_maps_.empty()) try { write_small("/proc/sys/vm/max_map_count", saved_maps_ + "\n"); } catch (...) {}
         if (!saved_poll_.empty()) try { write_small("/sys/module/kvm/parameters/halt_poll_ns", saved_poll_ + "\n"); } catch (...) {}
         if (!saved_shmem_.empty()) try { write_small("/sys/kernel/mm/transparent_hugepage/shmem_enabled", saved_shmem_ + "\n"); } catch (...) {}
@@ -1060,7 +1063,15 @@ public:
 private:
     bool active_ = false;
     int level_ = 0;
-    std::string saved_maps_, saved_poll_, saved_shmem_;
+    bool clocks_ = false;
+    std::string saved_gpu_, saved_maps_, saved_poll_, saved_shmem_;
+    static constexpr const char* gpu_clock_path = "/sys/kernel/gpu/gpu_max_clock";
+    static bool is_exynos2400() {
+        const std::pair<const char*, const char*> clusters[] = {{"policy4", "2592000"}, {"policy7", "2900000"}, {"policy9", "3207000"}};
+        for (const auto& [policy, max] : clusters)
+            if (trim(read_small(std::string("/sys/devices/system/cpu/cpufreq/") + policy + "/cpuinfo_max_freq").value_or("")) != max) return false;
+        return true;
+    }
     static std::string extract_bracket(const std::string& text) {
         const auto a = text.find('['), b = text.find(']');
         return (a != std::string::npos && b != std::string::npos && b > a + 1) ? text.substr(a + 1, b - a - 1) : std::string();
@@ -1073,6 +1084,7 @@ private:
         const int idx = std::clamp(lvl, 0, 3);
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n"); } catch (...) {}
         try { write_small("/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit", "-1\n"); } catch (...) {}
+        if (!clocks_) return;
         const std::pair<const char*, const char*> clusters[] = {
             {"policy4", p4[idx]}, {"policy7", p7[idx]}, {"policy9", p9[idx]}
         };
@@ -1080,7 +1092,7 @@ private:
             const std::string base = std::string("/sys/devices/system/cpu/cpufreq/") + pol;
             try { write_small(base + "/scaling_max_freq", std::string(cap) + "\n"); } catch (...) {}
         }
-        try { write_small("/sys/kernel/gpu/gpu_max_clock", std::string(gpu[idx]) + "\n"); } catch (...) {}
+        try { write_small(gpu_clock_path, std::string(gpu[idx]) + "\n"); } catch (...) {}
     }
 };
 std::vector<Fd> open_volume_key_inputs() {
@@ -1367,6 +1379,7 @@ int android_display_sentinel_main() {
     std::optional<std::chrono::steady_clock::time_point> combo_since;
     Fd watched;
     std::string watched_bin, watched_sock;
+    std::string watched_oom_path, watched_oom_score;
     std::string reason, input;
     const auto started = std::chrono::steady_clock::now();
     auto last_tick = started;
@@ -1388,6 +1401,7 @@ int android_display_sentinel_main() {
         const int watched_idx = watched.get() >= 0 ? static_cast<int>(events.size()) : -1;
         if (watched.get() >= 0) events.push_back({watched.get(), POLLIN, 0});
         const size_t key_base = events.size();
+        // One entry per key input is expected below, in the same order.
         for (const auto& kfd : key_inputs) events.push_back({kfd.get(), POLLIN, 0});
         const int timeout_ms = combo_since ? 250 : 2000;
         const int count = poll(events.data(), static_cast<nfds_t>(events.size()), timeout_ms);
@@ -1395,9 +1409,23 @@ int android_display_sentinel_main() {
         if (count < 0) { reason = std::string("poll: ") + std::strerror(errno); break; }
 #ifdef __linux__
         for (size_t i = 0; i < key_inputs.size(); ++i) {
-            if (!(events[key_base + i].revents & POLLIN)) continue;
+            const auto revents = events[key_base + i].revents;
+            if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                // Unplugged: poll() would report it forever, and its keys are never released.
+                key_inputs[i] = Fd();
+                vol_up_down = vol_down_down = false;
+                power_since.reset();
+                continue;
+            }
+            if (!(revents & POLLIN)) continue;
             struct input_event ev{};
             while (read(key_inputs[i].get(), &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
+                if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                    // Events were lost, releases possibly among them.
+                    vol_up_down = vol_down_down = false;
+                    power_since.reset();
+                    continue;
+                }
                 if (ev.type != EV_KEY) continue;
                 if (ev.code == KEY_VOLUMEUP) vol_up_down = (ev.value != 0);
                 else if (ev.code == KEY_VOLUMEDOWN) vol_down_down = (ev.value != 0);
@@ -1452,6 +1480,7 @@ int android_display_sentinel_main() {
                 }
             }
         }
+        std::erase_if(key_inputs, [](const Fd& fd) { return fd.get() < 0; });
         if (plan.vol_combo_seconds > 0) {
             if (vol_up_down && vol_down_down) {
                 if (!combo_since) combo_since = std::chrono::steady_clock::now();
@@ -1570,8 +1599,14 @@ int android_display_sentinel_main() {
                     try {
                         const int vpid = std::stoi(pid_str);
                         watched = Fd(static_cast<int>(syscall(SYS_pidfd_open, vpid, 0)));
-                        // Protect crosvm from Android lmkd / Linux OOM SIGKILL (pKVM hard-locks on SIGKILL).
-                        try { write_small("/proc/" + std::to_string(vpid) + "/oom_score_adj", "-1000\n"); } catch (...) {}
+                        // A SIGKILL from lmkd or the OOM killer can hard-lock a pKVM host. Only exempt
+                        // crosvm while the Android UI is stopped: with the UI running, lmkd kills the
+                        // launcher over and over instead.
+                        if (plan.stop_zygote) {
+                            const auto path = "/proc/" + std::to_string(vpid) + "/oom_score_adj";
+                            const auto previous = trim(read_small(path).value_or(""));
+                            try { write_small(path, "-1000\n"); watched_oom_path = path; watched_oom_score = previous; } catch (...) {}
+                        }
                     } catch (...) { watched = Fd(); }
                 }
             }
@@ -1613,6 +1648,13 @@ int android_display_sentinel_main() {
             say("progress kill-vm");
             syscall(SYS_pidfd_send_signal, watched.get(), SIGKILL, nullptr, 0);
             (void)wait_pidfd_exit(watched.get(), 10000);
+        }
+        if (!exited && !watched_oom_path.empty()) {
+            // crosvm outlives the session: end its exemption before the Android UI returns.
+            pollfd state{watched.get(), POLLIN, 0};
+            if (poll(&state, 1, 0) == 0) {
+                try { write_small(watched_oom_path, (watched_oom_score.empty() ? "0" : watched_oom_score) + "\n"); } catch (...) {}
+            }
         }
         watched = Fd();
     }

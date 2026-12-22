@@ -395,6 +395,11 @@ bool VmRuntime::inspect_process(const std::function<void(int64_t, const Observat
     visitor(process_->pid(), version_.observe());
     return true;
 }
+// Under Exynos pKVM (/sys/module/sgpu), SIGKILL on a live crosvm process can
+// trigger a spinlock hard lockup and hardware watchdog reset.
+bool VmRuntime::kill_hangs_host() const {
+    return !qemu_ && access("/sys/module/sgpu", F_OK) == 0;
+}
 bool VmRuntime::signal_process(int64_t pid, const Observation& expected, int number) {
     if (number != SIGTERM && number != SIGKILL)
         throw ServiceError(ErrorCode::invalid_argument, "Unsupported VM process signal");
@@ -405,6 +410,8 @@ bool VmRuntime::signal_process(int64_t pid, const Observation& expected, int num
         if (retired_ || context_.private_console || !process_ || pid <= 1 || process_->pid() != pid ||
             (state_ != State::running && state_ != State::suspended && state_ != State::stopping))
             throw ServiceError(ErrorCode::conflict, "VM process changed before signalling");
+        if (number == SIGKILL && kill_hangs_host())
+            throw ServiceError(ErrorCode::unavailable, "SIGKILL on crosvm can hard-lock this device; use SIGTERM");
         version_.admit(expected);
         if (!process_->signal(number)) return false;
         stopped_by_user_ = true;
@@ -1582,10 +1589,7 @@ std::shared_ptr<config::DiskFileLeases::Lease> VmRuntime::private_disk_lease() c
 }
 void VmRuntime::kill_process() {
     std::lock_guard lock(state_mutex_);
-    // Under Exynos pKVM (/sys/module/sgpu), SIGKILL on a live crosvm process can
-    // trigger a spinlock hard lockup and hardware watchdog reset; use SIGTERM.
-    const bool pkvm_sgpu = !qemu_ && access("/sys/module/sgpu", F_OK) == 0;
-    if (process_) process_->signal(pkvm_sgpu ? SIGTERM : SIGKILL);
+    if (process_) process_->signal(kill_hangs_host() ? SIGTERM : SIGKILL);
 }
 // QemuBackendInstance.sendQMP: greeting, qmp_capabilities, one command.
 int VmRuntime::send_qmp(const std::string& command) {
@@ -1914,8 +1918,7 @@ void VmRuntime::shutdown(std::chrono::milliseconds timeout) {
     stop();
     std::unique_lock lock(state_mutex_);
     if (idle_.wait_for(lock, timeout, [&] { return state_ == State::stopped && !worker_; })) return;
-    const bool pkvm_sgpu = !qemu_ && access("/sys/module/sgpu", F_OK) == 0;
-    if (process_) process_->signal(pkvm_sgpu ? SIGTERM : SIGKILL);
+    if (process_) process_->signal(kill_hangs_host() ? SIGTERM : SIGKILL);
     idle_.wait_for(lock, std::chrono::seconds(10), [&] { return state_ == State::stopped && !worker_; });
 }
 }

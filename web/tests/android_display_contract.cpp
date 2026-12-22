@@ -532,8 +532,8 @@ int main() {
             auto lease = f.service->acquire("vm-a", "Windows");
             auto owned = api.read(admin);
             check(owned["state"] == "stopped" && owned["owner"]["kind"] == "vm" && owned["owner"]["vmId"] == "vm-a" && owned["autoRestoreAtMs"].isNull() && owned["restoreOnNetworkLoss"] == false, "vm ownership");
-            lease->watch(555);
-            check(f.sentinels.size() == 1 && f.sentinels[0]->commands.back() == "watch 555", "sentinel watches the VMM");
+            lease->watch(555, "/bin/crosvm", "/run/vm.sock");
+            check(f.sentinels.size() == 1 && f.sentinels[0]->commands.back() == "watch 555|/bin/crosvm|/run/vm.sock", "sentinel watches the VMM");
             check(f.finish(api, f.request("manual-restore", "restore", owned))["errorCode"] == "CONFLICT", "manual restore refused for a VM session");
             try { f.service->acquire("vm-b", "Other"); throw std::runtime_error("second lease granted"); }
             catch (const std::runtime_error& error) { check(std::string(error.what()).find("already") != std::string::npos, "second lease reason"); }

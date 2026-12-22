@@ -246,6 +246,7 @@ private:
                std::array<int, 3> stdio_override = {-1, -1, -1});
     int send_qmp(const std::string& command);
     void reap_and_cleanup();
+    bool kill_hangs_host() const;
     void finish_stopped(int code);
     void finish_stopped_locked(int code); // lifecycle lock held
     std::optional<State> claim_action(const std::optional<Observation>& expected, std::initializer_list<State> allowed,

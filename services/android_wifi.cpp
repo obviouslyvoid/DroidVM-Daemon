@@ -2,6 +2,8 @@
 #include "android_wifi.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -117,25 +119,75 @@ std::string strip_quotes(std::string s) {
     return s;
 }
 // Build a single network={} block for ssid from Android's WifiConfigStore.xml (Android 14+ / Samsung).
+// Android stores an SSID either quoted, or as unquoted hex when it is not valid UTF-8.
+std::string ssid_bytes(const std::string& stored) {
+    if (stored.size() >= 2 && stored.front() == '"' && stored.back() == '"') return stored.substr(1, stored.size() - 2);
+    const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    if (stored.empty() || stored.size() % 2) return stored;
+    std::string out;
+    for (size_t i = 0; i < stored.size(); i += 2) {
+        const int high = digit(stored[i]), low = digit(stored[i + 1]);
+        if (high < 0 || low < 0) return stored;
+        out.push_back(static_cast<char>(high * 16 + low));
+    }
+    return out;
+}
+std::string hex(const std::string& bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char c : bytes) { out.push_back(digits[c >> 4]); out.push_back(digits[c & 15]); }
+    return out;
+}
+// The WifiConfiguration.SECURITY_TYPE_* values of a stored network.
+std::set<int> security_types(const std::string& block) {
+    static const std::string tag = "<int name=\"SecurityType\" value=\"";
+    std::set<int> out;
+    for (size_t pos = 0; (pos = block.find(tag, pos)) != std::string::npos;) {
+        pos += tag.size();
+        out.insert(std::atoi(block.c_str() + pos));
+    }
+    return out;
+}
 std::string build_network_block_from_store(const std::string& xml, const std::string& target_ssid) {
+    constexpr int open = 0, wpa2 = 2, wpa3 = 4, owe = 6;
+    bool unsupported = false;
     size_t pos = 0;
     while ((pos = xml.find("<WifiConfiguration>", pos)) != std::string::npos) {
         const auto end = xml.find("</WifiConfiguration>", pos);
         if (end == std::string::npos) break;
         const auto block = xml.substr(pos, end - pos);
         pos = end + 20;
-        const auto ssid = strip_quotes(xml_string_tag(block, "SSID"));
+        const auto ssid = ssid_bytes(xml_string_tag(block, "SSID"));
         if (ssid != target_ssid) continue;
-        const auto psk = strip_quotes(xml_string_tag(block, "PreSharedKey"));
-        std::string out = "\nnetwork={\n\tssid=\"" + ssid + "\"\n";
-        if (!psk.empty()) {
-            out += "\tpsk=\"" + psk + "\"\n";
-        } else {
+        const auto stored = xml_string_tag(block, "PreSharedKey");
+        const auto secret = strip_quotes(stored);
+        const bool raw_key = stored == secret; // 64 hex digits, no passphrase
+        need(std::none_of(secret.begin(), secret.end(), [](unsigned char c) { return c < 0x20; }), "invalid saved Wi-Fi key");
+        const auto types = security_types(block);
+        // A store without security types only tells protected networks from open ones.
+        const bool use_wpa2 = !secret.empty() && (types.empty() || types.contains(wpa2));
+        const bool use_wpa3 = !secret.empty() && !raw_key && types.contains(wpa3);
+        const bool use_owe = secret.empty() && types.contains(owe);
+        const bool use_open = secret.empty() && (types.empty() || types.contains(open));
+        std::string out = "\nnetwork={\n\tssid=" + hex(ssid) + "\n";
+        if (use_wpa2 || use_wpa3) {
+            out += std::string("\tkey_mgmt=") + (use_wpa2 ? use_wpa3 ? "WPA-PSK SAE" : "WPA-PSK" : "SAE") + "\n";
+            if (use_wpa2) out += raw_key ? "\tpsk=" + secret + "\n" : "\tpsk=\"" + secret + "\"\n";
+            if (use_wpa3) out += "\tsae_password=\"" + secret + "\"\n";
+            // WPA3 requires protected management frames; with WPA2 they are optional.
+            if (use_wpa3) out += use_wpa2 ? "\tieee80211w=1\n" : "\tieee80211w=2\n";
+        } else if (use_owe && !use_open) {
+            out += "\tkey_mgmt=OWE\n\tieee80211w=2\n";
+        } else if (use_open) {
             out += "\tkey_mgmt=NONE\n";
+        } else {
+            unsupported = true; // WEP, enterprise, WAPI, ...
+            continue;
         }
         out += "}\n";
         return out;
     }
+    need(!unsupported, "this Wi-Fi network's security type is not supported (use WPA2, WPA3 or an open network)");
     return {};
 }
 std::string wpa_ctrl_command(const std::string& ctrl_dir, const std::string& iface, const std::string& cmd) {
