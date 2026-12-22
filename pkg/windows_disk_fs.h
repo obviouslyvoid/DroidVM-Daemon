@@ -51,7 +51,8 @@ struct DiskPartitionTable {
     std::vector<DiskPartitionInfo> partitions;
 };
 
-// Read-only directory listing inside a standalone raw or QCOW2 v2/v3 Windows disk image.
+// Read-only directory listing inside a raw or QCOW2 v2/v3 Windows disk image
+// (including backing-file overlay chains).
 // Supports GPT ESP (FAT32) and Windows NTFS partitions without external dependencies.
 // Optional query filters entry names case-insensitively before applying the result cap.
 // Throws std::runtime_error on I/O, format, or path errors.

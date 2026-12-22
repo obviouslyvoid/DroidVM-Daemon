@@ -863,6 +863,11 @@ int main(int argc, char** argv) {
                 win_ctx.configuration = configuration.get();
                 win_ctx.data_dir = tool_data_dir.empty() ? std::string("/data/data/") + DROIDVM_PACKAGE_NAME : tool_data_dir;
                 win_ctx.cache_dir = win_ctx.data_dir + "/cache/uup";
+                win_ctx.optimize_sdcard = [&] {
+                    if (geteuid() != 0) return false;
+                    if (host_preferences) return host_preferences->values()["optimize_sdcard"].asBool();
+                    return true;
+                };
                 win_ctx.log = [&](const char* level, const std::string& text) { if (log) log->write(level, text); };
                 windows_service = std::make_unique<droidvm::pkg::WindowsOperationService>(std::move(win_ctx));
                 dispatcher.set_windows_operations(windows_service.get());

@@ -19,6 +19,7 @@ struct WindowsOperationContext {
     std::string data_dir;
     std::string cache_dir; // Defaults to <data_dir>/cache/uup for UUP downloads.
     std::string tool_path; // Optional explicit path (tests or WINTOOL_BIN override).
+    std::function<bool()> optimize_sdcard = [] { return false; };
     std::function<void(const char* level, const std::string& text)> log = [](const char*, const std::string&) {};
 };
 

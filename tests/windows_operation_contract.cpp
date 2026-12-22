@@ -133,6 +133,36 @@ int main() {
         assert(view.result["outputPath"] == (tmp / "win11.qcow2").string());
     }
 
+    // 3a. A missing output folder is created before wintool runs; one that cannot be is reported
+    for (const auto* action : {"build-disk", "uup-build"}) {
+        auto folder_ctx = ctx;
+        folder_ctx.cache_dir = (tmp / "uup-cache").string();
+        pkg::WindowsOperationService folder_service(folder_ctx);
+        const auto build =[&](const fs::path& output) {
+            Json::Value req(Json::objectValue);
+            req["action"] = action;
+            req["sourcePath"] = "/tmp/win11.iso";
+            req["index"] = 1;
+            req["architecture"] = "arm64";
+            req["language"] = "zh-CN";
+            req["edition"] = "Professional";
+            req["outputPath"] = output.string();
+            req["sizeMib"] = 32768;
+            req["format"] = "qcow2";
+            req["outputKind"] = "qcow2";
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:new-folder", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return folder_service.execute(admin, req, ctl); });
+            return wait_done(tasks, admin, ref);
+        };
+        const auto output = tmp / action / "DroidVM" / "win11.qcow2";
+        const auto ok_res = build(output);
+        (void)ok_res;
+        assert(ok_res.state == TaskState::succeeded);
+        assert(fs::is_regular_file(output));
+        const auto fail_res = build(output / "below-a-file" / "win11.qcow2");
+        (void)fail_res;
+        assert(fail_res.state == TaskState::failed);
+    }
 
     // 3b. Auto-register built disk/ISO outputs in disks.json (deduping symlink aliases, skipping WIM)
     {
@@ -255,6 +285,124 @@ int main() {
             assert(configuration.disks()->snapshot(admin)->document["disks"].size() == 3);
         }
 
+        // Built-in Windows driver pack listing & installation against registered disk
+        {
+            const auto drv_root = tmp / "prebuilt_data" / "usr/share/droidvm/windows-drivers";
+            fs::create_directories(drv_root / "drivers/viostor");
+            fs::create_directories(drv_root / "drivers/pvmpower");
+            fs::create_directories(drv_root / "drivers/virtio-gpu");
+            { std::ofstream f(drv_root / "DroidVM_Test.cer"); f << "CERT"; }
+            { std::ofstream f(drv_root / "DroidVM_GPU_Test.cer"); f << "GPUCERT"; }
+            { std::ofstream f(drv_root / "drivers/viostor/viostor.inf"); f << "[Version]\n"; }
+            { std::ofstream f(drv_root / "drivers/pvmpower/pvmpower.inf"); f << "[Version]\n"; }
+            { std::ofstream f(drv_root / "drivers/virtio-gpu/virtio_wddm_rs.inf"); f << "[Version]\n"; }
+            {
+                std::ofstream f(drv_root / "manifest.json");
+                f << R"({
+                    "arch": "arm64",
+                    "source": "Droid-VM/gunyah-guest-drivers-windows",
+                    "commit": "a8f5abd",
+                    "cert": "DroidVM_Test.cer",
+                    "certs": ["DroidVM_Test.cer", "DroidVM_GPU_Test.cer"],
+                    "driversDir": "drivers",
+                    "testSigning": true,
+                    "realTimeIsUniversal": true,
+                    "drivers": [
+                        {"id": "viostor", "path": "drivers/viostor", "inf": "viostor.inf", "name": "VirtIO Block", "essential": true},
+                        {"id": "pvmpower", "path": "drivers/pvmpower", "inf": "pvmpower.inf", "name": "Gunyah Power", "rootDevice": "ROOT\\PVMPOWER", "essential": true},
+                        {"id": "virtio-gpu", "path": "drivers/virtio-gpu", "inf": "virtio_wddm_rs.inf", "name": "VirtIO GPU 3D", "cert": "DroidVM_GPU_Test.cer", "essential": true}
+                    ]
+                })";
+            }
+
+            const auto log_path = tmp / "builtin_mock.log";
+            const auto mock_builtin = tmp / "mock_wintool_builtin.sh";
+            {
+                std::ofstream f(mock_builtin);
+                f << "#!/bin/sh\n"
+                  << "echo \"$@\" >> \"" << log_path.string() << "\"\n"
+                  << "if [ \"$1\" = \"image\" ] && [ \"$2\" = \"add-root-device\" ] && [ -f \"" << (tmp / "root_exists").string() << "\" ]; then\n"
+                  << "  echo \"driver: the image already has ROOT\\\\PVMPOWER\\\\0000\" >&2\n"
+                  << "  exit 1\n"
+                  << "fi\n"
+                  << "echo '{\"ok\":true}'\n";
+            }
+            chmod(mock_builtin.c_str(), 0755);
+
+            pkg::WindowsOperationContext bctx;
+            bctx.tool_path = mock_builtin.string();
+            bctx.data_dir = (tmp / "prebuilt_data").string();
+            bctx.configuration = &configuration;
+            pkg::WindowsOperationService bsvc(bctx);
+
+            Json::Value list_req(Json::objectValue);
+            list_req["action"] = "list-builtin-drivers";
+            const auto list_norm = pkg::validate_windows_operation(list_req);
+            const auto list_ref = reg_tasks.submit(admin, {"windows_operation", "windows:list-builtin", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return bsvc.execute(admin, list_norm, ctl); });
+            const auto list_view = wait_done(reg_tasks, admin, list_ref);
+            assert(list_view.state == TaskState::succeeded);
+            assert(list_view.result["builtinDrivers"]["available"].asBool());
+            assert(list_view.result["builtinDrivers"]["hasCert"].asBool());
+            assert(list_view.result["builtinDrivers"]["certCount"].asUInt() == 2);
+            assert(list_view.result["builtinDrivers"]["count"].asUInt() == 3);
+            assert(list_view.result["builtinDrivers"]["drivers"][1]["rootDevice"].asString() == "ROOT\\PVMPOWER");
+
+            Json::Value inst_req(Json::objectValue);
+            inst_req["action"] = "install-builtin-drivers";
+            inst_req["diskId"] = first_id;
+            const auto inst_norm = pkg::validate_windows_operation(inst_req);
+            const auto inst_ref = reg_tasks.submit(admin, {"windows_operation", "windows:install-builtin", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return bsvc.execute(admin, inst_norm, ctl); });
+            const auto inst_view = wait_done(reg_tasks, admin, inst_ref);
+            assert(inst_view.state == TaskState::succeeded);
+            assert(inst_view.result["payload"]["installedCount"].asUInt() == 3);
+            assert(inst_view.result["payload"]["certInstalled"].asBool());
+            assert(inst_view.result["payload"]["testSigningEnabled"].asBool());
+            assert(inst_view.result["payload"]["rootDevicesRegistered"].asUInt() == 1);
+
+            std::ifstream log_in(log_path);
+            std::string logged((std::istreambuf_iterator<char>(log_in)), std::istreambuf_iterator<char>());
+            assert(logged.find("DroidVM_Test.cer ROOT TrustedPublisher") != std::string::npos);
+            assert(logged.find("DroidVM_GPU_Test.cer ROOT TrustedPublisher") != std::string::npos);
+            assert(logged.find("image add-driver") != std::string::npos);
+            assert(logged.find("image add-root-device") != std::string::npos);
+            assert(logged.find("RealTimeIsUniversal") != std::string::npos);
+            // This pack has no network driver, so Modern Standby is left alone.
+            assert(logged.find("PlatformAoAcOverride") == std::string::npos);
+            assert(logged.find("bcd set") != std::string::npos);
+            assert(logged.find("testsigning on") != std::string::npos);
+
+            // Idempotent when ROOT\PVMPOWER\0000 already exists
+            { std::ofstream f(tmp / "root_exists"); f << "1"; }
+            const auto inst2_ref = reg_tasks.submit(admin, {"windows_operation", "windows:install-builtin-2", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return bsvc.execute(admin, inst_norm, ctl); });
+            const auto inst2_view = wait_done(reg_tasks, admin, inst2_ref);
+            assert(inst2_view.state == TaskState::succeeded);
+            assert(inst2_view.result["payload"]["rootDevicesRegistered"].asUInt() == 0);
+
+            // With NetKVM in the pack, S0 low power idle is turned off so the adapter stays up
+            fs::create_directories(drv_root / "drivers/NetKVM");
+            {
+                std::ofstream f(drv_root / "manifest.json");
+                f << R"({
+                    "arch": "arm64",
+                    "cert": "DroidVM_Test.cer",
+                    "driversDir": "drivers",
+                    "drivers": [
+                        {"id": "NetKVM", "path": "drivers/NetKVM", "inf": "netkvm.inf", "name": "VirtIO Net"}
+                    ]
+                })";
+            }
+            const auto inst3_ref = reg_tasks.submit(admin, {"windows_operation", "windows:install-builtin-3", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return bsvc.execute(admin, inst_norm, ctl); });
+            const auto inst3_view = wait_done(reg_tasks, admin, inst3_ref);
+            assert(inst3_view.state == TaskState::succeeded);
+            std::ifstream net_log(log_path);
+            const std::string net_logged((std::istreambuf_iterator<char>(net_log)), std::istreambuf_iterator<char>());
+            assert(net_logged.find("Control\\Power PlatformAoAcOverride REG_DWORD 0") != std::string::npos);
+        }
+
         close(dir_fd);
     }
 
@@ -321,6 +469,89 @@ int main() {
         disp["objects"].append("{11111111-1111-1111-1111-111111111111}");
         disp["mode"] = "set";
         assert(pkg::validate_windows_operation(disp)["mode"] == "set");
+
+        Json::Value bdisk(Json::objectValue);
+        bdisk["action"] = "build-disk";
+        bdisk["sourcePath"] = "/tmp/win.iso";
+        bdisk["index"] = 1;
+        bdisk["outputPath"] = "/tmp/out.qcow2";
+        bdisk["sizeMib"] = 40960;
+        bdisk["format"] = "qcow2";
+        bdisk["installBuiltinDrivers"] = true;
+        bdisk["builtinDriverIds"].append("viostor");
+        const auto bdisk_norm = pkg::validate_windows_operation(bdisk);
+        assert(bdisk_norm["installBuiltinDrivers"].asBool());
+        assert(bdisk_norm["builtinDriverIds"].size() == 1);
+
+        Json::Value uup(Json::objectValue);
+        uup["action"] = "uup-build";
+        uup["architecture"] = "arm64";
+        uup["language"] = "zh-cn";
+        uup["edition"] = "Professional";
+        uup["outputKind"] = "qcow2";
+        uup["outputPath"] = "/tmp/uup.qcow2";
+        uup["sizeMib"] = 40960;
+        uup["installBuiltinDrivers"] = true;
+        const auto uup_norm = pkg::validate_windows_operation(uup);
+        assert(uup_norm["installBuiltinDrivers"].asBool());
+    }
+
+    // 5b. optimize_sdcard path translation (/storage/emulated/ and /sdcard/ -> /data/media/)
+    {
+        const auto arg_log = tmp / "opt_sdcard_args.log";
+        const auto opt_mock = tmp / "mock_opt_wintool.sh";
+        {
+            std::ofstream out(opt_mock);
+#ifdef __ANDROID__
+            out << "#!/system/bin/sh\n";
+#else
+            out << "#!/bin/sh\n";
+#endif
+            out << "printf '%s\\n' \"$*\" >> \"" << arg_log.string() << "\"\n"
+                << "if [ \"$1\" = \"inspect\" ]; then\n"
+                << "  printf '{\"source\":\"iso\",\"member\":\"sources/install.wim\",\"compression\":\"LZX\",\"bytes\":1024,\"images\":[]}\\n'\n"
+                << "  exit 0\n"
+                << "fi\n"
+                << "if [ \"$1\" = \"bcd\" ] && [ \"$2\" = \"enum\" ]; then\n"
+                << "  printf '{\"objects\":[]}\\n'\n"
+                << "  exit 0\n"
+                << "fi\n"
+                << "exit 2\n";
+        }
+        chmod(opt_mock.c_str(), 0755);
+
+        pkg::WindowsOperationContext opt_ctx;
+        opt_ctx.tool_path = opt_mock.string();
+        opt_ctx.optimize_sdcard = [] { return true; };
+        pkg::WindowsOperationService opt_svc(opt_ctx);
+
+        {
+            Json::Value req(Json::objectValue);
+            req["action"] = "inspect-source";
+            req["sourcePath"] = "/storage/emulated/0/Download/win11.iso";
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:inspect-source", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return opt_svc.execute(admin, req, ctl); });
+            const auto view = wait_done(tasks, admin, ref);
+            assert(view.state == TaskState::succeeded);
+        }
+        {
+            Json::Value req(Json::objectValue);
+            req["action"] = "inspect-bcd";
+            req["bcdPath"] = "/sdcard/DroidVM/BCD";
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:inspect-bcd", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return opt_svc.execute(admin, req, ctl); });
+            const auto view = wait_done(tasks, admin, ref);
+            assert(view.state == TaskState::succeeded);
+            // User-facing result must keep the logical path, not /data/media/.
+            assert(view.result["bcdPath"].asString() == "/sdcard/DroidVM/BCD");
+        }
+
+        std::ifstream in(arg_log);
+        std::string line1, line2;
+        assert(std::getline(in, line1));
+        assert(std::getline(in, line2));
+        assert(line1 == "inspect /data/media/0/Download/win11.iso");
+        assert(line2 == "bcd enum /data/media/0/DroidVM/BCD");
     }
 
     // 6. Optional live smoke test with real wintool binary (WINTOOL_LIVE_BIN)

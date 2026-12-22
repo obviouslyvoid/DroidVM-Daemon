@@ -49,10 +49,24 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         else normalized["bcdPath"] = abs_path(op["bcdPath"]);
     };
 
+    auto driver_id_list = [&](const Json::Value& arr) {
+        if (!arr.isArray() || arr.size() > 64) invalid();
+        Json::Value out(Json::arrayValue);
+        for (const auto& item : arr) {
+            const auto name = text(item, 64);
+            if (name == "." || name == ".." ||
+                name.find("..") != std::string::npos ||
+                name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos)
+                invalid();
+            out.append(name);
+        }
+        return out;
+    };
+
     if (action == "inspect-source") {
         allow_only({"action", "sourcePath"});
         normalized["sourcePath"] = abs_path(op["sourcePath"]);
-    } else if (action == "uup-options") {
+    } else if (action == "uup-options" || action == "list-builtin-drivers") {
         allow_only({"action"});
     } else if (action == "uup-updates") {
         allow_only({"action", "architecture", "query", "limit"});
@@ -81,6 +95,7 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
             "action", "architecture", "catalogBuild", "language", "edition", "outputKind",
             "outputPath", "sizeMib", "sectorSize", "dataOnly", "integrateUpdates", "offline",
             "unattendPath", "unattendXml", "driverPath", "driverPaths",
+            "installBuiltinDrivers", "builtinDriverIds",
             "bcdTestSigning", "bcdNoIntegrityChecks", "bcdDebug",
         });
         const auto arch = text(op["architecture"], 16);
@@ -143,6 +158,13 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
             Json::Value paths(Json::arrayValue);
             for (const auto& item : op["driverPaths"]) paths.append(abs_path(item));
             normalized["driverPaths"] = std::move(paths);
+        }
+        if (op.isMember("installBuiltinDrivers")) {
+            if (!op["installBuiltinDrivers"].isBool()) invalid();
+            normalized["installBuiltinDrivers"] = op["installBuiltinDrivers"].asBool();
+        }
+        if (op.isMember("builtinDriverIds") && !op["builtinDriverIds"].isNull()) {
+            normalized["builtinDriverIds"] = driver_id_list(op["builtinDriverIds"]);
         }
         if (op.isMember("bcdTestSigning")) {
             if (!op["bcdTestSigning"].isBool()) invalid();
@@ -226,6 +248,7 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         allow_only({
             "action", "sourcePath", "index", "outputPath", "sizeMib", "format", "sectorSize", "dataOnly",
             "unattendPath", "unattendXml", "driverPath", "driverPaths",
+            "installBuiltinDrivers", "builtinDriverIds",
             "bcdTestSigning", "bcdNoIntegrityChecks", "bcdDebug",
         });
         normalized["sourcePath"] = abs_path(op["sourcePath"]);
@@ -264,6 +287,13 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
             Json::Value paths(Json::arrayValue);
             for (const auto& item : op["driverPaths"]) paths.append(abs_path(item));
             normalized["driverPaths"] = std::move(paths);
+        }
+        if (op.isMember("installBuiltinDrivers")) {
+            if (!op["installBuiltinDrivers"].isBool()) invalid();
+            normalized["installBuiltinDrivers"] = op["installBuiltinDrivers"].asBool();
+        }
+        if (op.isMember("builtinDriverIds") && !op["builtinDriverIds"].isNull()) {
+            normalized["builtinDriverIds"] = driver_id_list(op["builtinDriverIds"]);
         }
         if (op.isMember("bcdTestSigning")) {
             if (!op["bcdTestSigning"].isBool()) invalid();
@@ -572,6 +602,31 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         if (op.isMember("stageOnly")) {
             if (!op["stageOnly"].isBool()) invalid();
             normalized["stageOnly"] = op["stageOnly"].asBool();
+        }
+    } else if (action == "install-builtin-drivers") {
+        allow_only({
+            "action", "diskId", "driverIds",
+            "installCert", "enableTestSigning", "registerRootDevices", "setRtcUniversal",
+        });
+        normalized["diskId"] = id(op["diskId"]);
+        if (op.isMember("driverIds") && !op["driverIds"].isNull()) {
+            normalized["driverIds"] = driver_id_list(op["driverIds"]);
+        }
+        if (op.isMember("installCert")) {
+            if (!op["installCert"].isBool()) invalid();
+            normalized["installCert"] = op["installCert"].asBool();
+        }
+        if (op.isMember("enableTestSigning")) {
+            if (!op["enableTestSigning"].isBool()) invalid();
+            normalized["enableTestSigning"] = op["enableTestSigning"].asBool();
+        }
+        if (op.isMember("registerRootDevices")) {
+            if (!op["registerRootDevices"].isBool()) invalid();
+            normalized["registerRootDevices"] = op["registerRootDevices"].asBool();
+        }
+        if (op.isMember("setRtcUniversal")) {
+            if (!op["setRtcUniversal"].isBool()) invalid();
+            normalized["setRtcUniversal"] = op["setRtcUniversal"].asBool();
         }
     } else if (action == "add-certificate") {
         allow_only({"action", "diskId", "certPath", "stores"});

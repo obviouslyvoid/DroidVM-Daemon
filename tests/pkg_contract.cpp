@@ -116,7 +116,8 @@ template<class F> void fails_any(F&& fn, const char* detail) {
     throw std::runtime_error(std::string("expected failure: ") + detail);
 }
 struct Temporary {
-    std::string path = "/data/local/tmp/droidvm-pkg-contract-" + random_id(false);
+    std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/data/local/tmp") +
+        "/droidvm-pkg-contract-" + random_id(false);
     Temporary() { check(mkdir(path.c_str(), 0700) == 0, "create test directory"); }
     ~Temporary() { delete_tree(path); }
     std::string at(const std::string& name) const { return path + "/" + name; }
@@ -1058,6 +1059,23 @@ void package_transfers() {
     check(unlink(path_join(residue, "keep.txt").c_str()) == 0, "remove test-owned unknown residue");
     restarted.maintenance();
     restarted.begin(caller, "after-cleanup", {{"fresh.vmpkg", 0}});
+    restarted.erase(caller, "after-cleanup");
+    // Android cache cleanup may remove webui-transfers while idle; recover
+    // safely from ENOENT, while still rejecting directory replacement.
+    check(rmdir(dir.at("webui-transfers").c_str()) == 0, "simulate Android cache cleaner wiping webui-transfers");
+    const auto ext_file = dir.at("external.vmpkg");
+    put(ext_file, "ok");
+    {
+        auto pin = restarted.pin_source(caller, ext_file);
+        check(pin == nullptr && exists(dir.at("webui-transfers")),
+              "pin_source safely recreates wiped webui-transfers when idle");
+    }
+    restarted.begin(caller, "after-wipe", {{"fresh2.vmpkg", 0}});
+    restarted.erase(caller, "after-wipe");
+    check(rmdir(dir.at("webui-transfers").c_str()) == 0 && mkdir(dir.at("webui-transfers").c_str(), 0700) == 0,
+          "replace webui-transfers with a different inode");
+    fails_any([&] { restarted.pin_source(caller, ext_file); },
+              "replaced webui-transfers directory is still rejected");
     restarted.shutdown();
 }
 void package_transfer_cache_owner() {
@@ -2585,7 +2603,9 @@ int main(int argc, char** argv) {
         {"disk slot reattachment", disk_slot_reattachment},
         {"disk operation merge and delete", disk_operation_tree}, {"disk operation relocation", disk_operation_relocate}};
     if (geteuid() == 0) tests.emplace_back("root initializes App-owned transfer cache", package_transfer_cache_owner);
-    if (argc == 2 && std::string_view(argv[1]) == "--image-transfers") {
+    if (argc == 2 && std::string_view(argv[1]) == "--transfers") {
+        tests = {{"package transfer lifecycle", package_transfers}};
+    } else if (argc == 2 && std::string_view(argv[1]) == "--image-transfers") {
         tests = {{"image upload installation and lifetime", image_upload_installation},
             {"image installation configuration boundary", image_install_configuration_boundary},
             {"clone creates one target directory", disk_clone_directory}};

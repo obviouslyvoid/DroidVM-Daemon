@@ -239,13 +239,16 @@ struct TransferService::Shared {
     mutable std::mutex mutex;
     std::map<std::pair<std::string, std::string>, std::shared_ptr<Entry>> entries;
     std::atomic<bool> stopping{false};
+    std::atomic<size_t> active_uploads{0};
     uint64_t reserved = 0;
     uid_t owner = 0;
     std::vector<std::string> orphans;
     Limits limits;
     Now now;
     std::string root, cache_root;
-    Fd directory;
+    mutable std::mutex root_mutex;
+    Fd cache_directory;
+    mutable Fd directory;
     std::shared_ptr<config::DiskFileLeases> leases;
     std::mutex install_mutex;
     std::unique_ptr<config::JsonFile> install_journal;
@@ -300,10 +303,45 @@ struct TransferService::Shared {
         }
     }
     void verify_root() const {
+        std::lock_guard lock(root_mutex);
         struct stat held{}, current{};
-        if (fstat(directory.get(), &held) != 0 || stat(root.c_str(), &current) != 0 ||
-                held.st_dev != current.st_dev || held.st_ino != current.st_ino || !S_ISDIR(current.st_mode))
-            throw ServiceError(ErrorCode::conflict, "Package transfer directory changed");
+        if (fstat(directory.get(), &held) == 0 && stat(root.c_str(), &current) == 0 &&
+                held.st_dev == current.st_dev && held.st_ino == current.st_ino && S_ISDIR(current.st_mode))
+            return;
+        // Android's cache cleaner may wipe <app>/cache/webui-transfers while
+        // droidvmd is running. When no upload session is active and the parent
+        // cache directory fd still matches cache_root, safely recreate it
+        // instead of permanently failing every import with "changed".
+        if (errno == ENOENT && active_uploads.load() == 0 && cache_directory.get() >= 0) {
+            struct stat cache_held{}, cache_named{};
+            if (fstat(cache_directory.get(), &cache_held) == 0 && stat(cache_root.c_str(), &cache_named) == 0 &&
+                    S_ISDIR(cache_held.st_mode) && cache_held.st_uid == owner &&
+                    cache_held.st_dev == cache_named.st_dev && cache_held.st_ino == cache_named.st_ino) {
+                const bool created = mkdirat(cache_directory.get(), "webui-transfers", 0700) == 0;
+                if (created || errno == EEXIST) {
+                    Fd reopened(openat(cache_directory.get(), "webui-transfers",
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                    struct stat st{};
+                    if (reopened.get() >= 0 && fstat(reopened.get(), &st) == 0) {
+                        bool ok = true;
+                        if (created) {
+                            ok = st.st_uid == geteuid() &&
+                                fchown(reopened.get(), owner, owner) == 0 &&
+                                fchmod(reopened.get(), 0700) == 0 &&
+                                fstat(reopened.get(), &st) == 0;
+                        }
+                        if (ok && st.st_uid == owner && (st.st_mode & 077) == 0 &&
+                                stat(root.c_str(), &current) == 0 &&
+                                st.st_dev == current.st_dev && st.st_ino == current.st_ino && S_ISDIR(current.st_mode)) {
+                            sync_file(cache_directory.get());
+                            directory = std::move(reopened);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        throw ServiceError(ErrorCode::conflict, "Package transfer directory changed");
     }
     std::shared_ptr<Entry> find(const CallContext& caller, const std::string& id, bool image = false) const {
         access(caller); identity(id);
@@ -358,7 +396,10 @@ struct TransferService::Shared {
                 throw ServiceError(ErrorCode::resource_exhausted, "Insufficient space for package upload");
         }
         entries.emplace(std::make_pair(entry->owner, entry->id), entry);
-        if (!entry->download) reserved += entry->total;
+        if (!entry->download) {
+            reserved += entry->total;
+            active_uploads.fetch_add(1);
+        }
     }
     void remove(const std::shared_ptr<Entry>& entry) {
         std::lock_guard lock(entry->mutex);
@@ -384,7 +425,10 @@ struct TransferService::Shared {
         std::lock_guard registry(mutex);
         const auto found = entries.find({entry->owner, entry->id});
         if (found != entries.end() && found->second == entry) {
-            if (!entry->download) reserved -= entry->total;
+            if (!entry->download) {
+                reserved -= entry->total;
+                active_uploads.fetch_sub(1);
+            }
             entries.erase(found);
         }
     }
@@ -406,6 +450,9 @@ TransferService::TransferService(int cache_fd, std::string path, uid_t owner, st
     if (!created && errno != EEXIST)
         throw ServiceError(ErrorCode::io_error, "Cannot create package transfer directory");
     auto& state = *shared_;
+    state.cache_directory = Fd(fcntl(cache_fd, F_DUPFD_CLOEXEC, 3));
+    if (state.cache_directory.get() < 0)
+        throw ServiceError(ErrorCode::io_error, "Cannot retain package transfer cache directory");
     state.root = path_join(path, "webui-transfers");
     state.cache_root = path;
     state.directory = Fd(openat(cache_fd, "webui-transfers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));

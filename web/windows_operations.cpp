@@ -50,7 +50,7 @@ Json::Value project_windows_result(const Json::Value& native) {
         "uup-options", "uup-updates", "uup-variants", "uup-build", "uup-servicing-plan", "build-disk",
         "catalog-search", "catalog-files", "catalog-download", "catalog-install-driver", "catalog-install-package",
         "inspect-disk", "inspect-bcd", "driver-info", "list-disk-files",
-        "add-driver", "remove-driver", "export-driver", "add-root-device", "add-certificate",
+        "add-driver", "install-builtin-drivers", "list-builtin-drivers", "remove-driver", "export-driver", "add-root-device", "add-certificate",
         "bcd-set", "bcd-deletevalue", "bcd-default", "bcd-timeout", "bcd-copy", "bcd-add-entry",
         "bcd-delete", "bcd-displayorder", "bcd-export", "bcd-import",
         "list-capabilities", "capability-info", "add-capability", "remove-capability",
@@ -93,6 +93,7 @@ Json::Value project_windows_result(const Json::Value& native) {
     if (native["driverDetail"].isObject()) result["driverDetail"] = native["driverDetail"];
     if (native["capabilities"].isArray()) result["capabilities"] = native["capabilities"];
     if (native["diskFiles"].isObject()) result["diskFiles"] = native["diskFiles"];
+    if (native["builtinDrivers"].isObject()) result["builtinDrivers"] = native["builtinDrivers"];
     if (native["payload"].isObject()) result["payload"] = native["payload"];
     return result;
 }

@@ -478,6 +478,42 @@ ErrorCode map_error_code(const ProcessOutcome& outcome) {
     return ErrorCode::internal;
 }
 
+std::string optimized_sdcard_path(const std::string& path, bool optimize) {
+    if (!optimize) return path;
+    constexpr std::string_view emulated = "/storage/emulated/";
+    if (path.starts_with(emulated)) return "/data/media/" + path.substr(emulated.size());
+    constexpr std::string_view sdcard = "/sdcard/";
+    if (path.starts_with(sdcard)) return "/data/media/0/" + path.substr(sdcard.size());
+    return path;
+}
+
+// wintool never creates the output folder, and the App's default one is missing on a new phone.
+// Go through the logical path so that shared storage assigns the owner and label.
+std::optional<TaskCompletion> prepare_output_folder(const std::string& output_path) {
+    const auto folder = std::filesystem::path(output_path).parent_path();
+    if (folder.empty()) return std::nullopt;
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    if (!ec) return std::nullopt;
+    return TaskCompletion::failure(ErrorCode::unavailable,
+        "Failed to create output folder " + folder.string() + ": " + ec.message());
+}
+
+// Images written straight to /data/media are root-owned 0600. The media provider serves the same
+// file as /storage/emulated and is not root, so nobody could open it there, not even the daemon.
+void publish_output(const std::string& io_path, const std::function<void(const char*, const std::string&)>& log) {
+    if (!io_path.starts_with("/data/media/")) return;
+    const auto folder = std::filesystem::path(io_path).parent_path();
+    struct stat owner{}, identity{};
+    Fd file(open(io_path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (file.get() < 0 || fstat(file.get(), &identity) != 0 || !S_ISREG(identity.st_mode)
+            || stat(folder.c_str(), &owner) != 0
+            || fchown(file.get(), owner.st_uid, owner.st_gid) != 0 || fchmod(file.get(), 0660) != 0) {
+        const std::string reason = std::strerror(errno);
+        if (log) log("WARN", "WindowsOperation: cannot share " + io_path + " with the media provider: " + reason);
+    }
+}
+
 struct DiskBinding {
     std::string path;
     ConfigurationService::DiskReservation reservation;
@@ -488,7 +524,8 @@ DiskBinding bind_registered_disk(
     ConfigurationService* configuration,
     const CallContext& caller,
     const std::string& disk_id,
-    bool writable) {
+    bool writable,
+    bool optimize_sdcard) {
     if (!configuration || !configuration->disks()) {
         throw ServiceError(ErrorCode::unavailable, "Disk registry unavailable");
     }
@@ -504,7 +541,7 @@ DiskBinding bind_registered_disk(
         throw ServiceError(ErrorCode::not_found, "Disk not found");
     }
     DiskBinding binding;
-    binding.path = resolved;
+    binding.path = optimized_sdcard_path(resolved, optimize_sdcard);
     if (writable) {
         binding.reservation = configuration->reserve_disks(snap->revision, {disk_id}, {});
     } else {
@@ -1235,6 +1272,210 @@ Json::Value build_disk_inspection(
     return out;
 }
 
+struct BuiltinDriverEntry {
+    std::string id;
+    std::string path;
+    std::string inf;
+    std::string name;
+    std::string root_device;
+    std::string cert_path;
+    bool essential = true;
+};
+
+struct BuiltinDriverPack {
+    bool available = false;
+    std::string root_dir;
+    std::string drivers_dir;
+    std::vector<std::string> cert_paths;
+    std::string arch = "arm64";
+    std::string source;
+    std::string commit;
+    bool test_signing = true;
+    bool real_time_is_universal = true;
+    std::vector<BuiltinDriverEntry> drivers;
+};
+
+std::string resolve_builtin_drivers_dir(const std::string& data_dir) {
+    if (const char* env = std::getenv("WINTOOL_BUILTIN_DRIVERS_DIR"); env && *env) {
+        return std::string(env);
+    }
+    if (!data_dir.empty()) {
+        return path_join(data_dir, "usr/share/droidvm/windows-drivers");
+    }
+    return {};
+}
+
+bool is_safe_driver_id(const std::string& id) {
+    if (id.empty() || id.size() > 64 || id == "." || id == ".." || id.find("..") != std::string::npos) {
+        return false;
+    }
+    return id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == std::string::npos;
+}
+
+bool is_safe_relative_subpath(const std::string& rel) {
+    if (rel.empty() || rel.front() == '/' || rel.find('\\') != std::string::npos || rel.find("..") != std::string::npos) {
+        return false;
+    }
+    return true;
+}
+
+BuiltinDriverPack load_builtin_driver_pack(const std::string& data_dir) {
+    BuiltinDriverPack pack;
+    pack.root_dir = resolve_builtin_drivers_dir(data_dir);
+    if (pack.root_dir.empty()) return pack;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(pack.root_dir, ec)) return pack;
+
+    const auto manifest_path = path_join(pack.root_dir, "manifest.json");
+    Json::Value manifest;
+    bool has_manifest = false;
+    if (std::filesystem::is_regular_file(manifest_path, ec)) {
+        std::ifstream in(manifest_path, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        has_manifest = parse_json_object(content, manifest);
+    }
+
+    if (has_manifest) {
+        if (manifest["arch"].isString() && !manifest["arch"].asString().empty()) {
+            pack.arch = manifest["arch"].asString();
+        }
+        if (manifest["source"].isString()) pack.source = manifest["source"].asString();
+        if (manifest["commit"].isString()) pack.commit = manifest["commit"].asString();
+        if (manifest["testSigning"].isBool()) pack.test_signing = manifest["testSigning"].asBool();
+        if (manifest["realTimeIsUniversal"].isBool()) pack.real_time_is_universal = manifest["realTimeIsUniversal"].asBool();
+
+        auto append_cert_rel = [&](const std::string& rel) -> std::string {
+            if (!is_safe_relative_subpath(rel)) return {};
+            const auto candidate = path_join(pack.root_dir, rel);
+            if (!std::filesystem::is_regular_file(candidate, ec)) return {};
+            if (std::find(pack.cert_paths.begin(), pack.cert_paths.end(), candidate) == pack.cert_paths.end()) {
+                pack.cert_paths.push_back(candidate);
+            }
+            return candidate;
+        };
+        if (manifest["cert"].isString()) {
+            append_cert_rel(manifest["cert"].asString());
+        }
+        if (manifest["certs"].isArray()) {
+            for (const auto& c : manifest["certs"]) {
+                if (c.isString()) append_cert_rel(c.asString());
+            }
+        }
+        if (manifest["driversDir"].isString() && is_safe_relative_subpath(manifest["driversDir"].asString())) {
+            const auto candidate = path_join(pack.root_dir, manifest["driversDir"].asString());
+            if (std::filesystem::is_directory(candidate, ec)) {
+                pack.drivers_dir = candidate;
+            }
+        }
+        if (manifest["drivers"].isArray()) {
+            for (const auto& item : manifest["drivers"]) {
+                if (!item.isObject() || !item["id"].isString()) continue;
+                const auto id = item["id"].asString();
+                if (!is_safe_driver_id(id)) continue;
+                const auto rel_path = item["path"].isString() && !item["path"].asString().empty()
+                    ? item["path"].asString()
+                    : ("drivers/" + id);
+                if (!is_safe_relative_subpath(rel_path)) continue;
+                const auto full_path = path_join(pack.root_dir, rel_path);
+                if (!std::filesystem::is_directory(full_path, ec)) continue;
+                BuiltinDriverEntry entry;
+                entry.id = id;
+                entry.path = full_path;
+                entry.inf = item["inf"].isString() ? item["inf"].asString() : "";
+                entry.name = item["name"].isString() && !item["name"].asString().empty()
+                    ? item["name"].asString()
+                    : id;
+                entry.root_device = item["rootDevice"].isString() ? item["rootDevice"].asString() : "";
+                if (item["cert"].isString()) {
+                    entry.cert_path = append_cert_rel(item["cert"].asString());
+                }
+                entry.essential = !item["essential"].isBool() || item["essential"].asBool();
+                pack.drivers.push_back(std::move(entry));
+            }
+        }
+    }
+
+    if (pack.cert_paths.empty()) {
+        const auto default_cert = path_join(pack.root_dir, "DroidVM_Test.cer");
+        if (std::filesystem::is_regular_file(default_cert, ec)) {
+            pack.cert_paths.push_back(default_cert);
+        }
+    }
+    if (pack.drivers_dir.empty()) {
+        const auto sub = path_join(pack.root_dir, "drivers");
+        if (std::filesystem::is_directory(sub, ec)) {
+            pack.drivers_dir = sub;
+        } else {
+            pack.drivers_dir = pack.root_dir;
+        }
+    }
+    if (pack.drivers.empty() && std::filesystem::is_directory(pack.drivers_dir, ec)) {
+        std::vector<std::filesystem::path> dirs;
+        for (const auto& dirent : std::filesystem::directory_iterator(pack.drivers_dir, ec)) {
+            if (dirent.is_directory(ec)) dirs.push_back(dirent.path());
+        }
+        std::sort(dirs.begin(), dirs.end());
+        for (const auto& d : dirs) {
+            const auto id = d.filename().string();
+            if (!is_safe_driver_id(id)) continue;
+            std::string inf_name;
+            for (const auto& f : std::filesystem::directory_iterator(d, ec)) {
+                if (!f.is_regular_file(ec)) continue;
+                auto ext = f.path().extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (ext == ".inf") {
+                    inf_name = f.path().filename().string();
+                    break;
+                }
+            }
+            if (inf_name.empty()) continue;
+            BuiltinDriverEntry entry;
+            entry.id = id;
+            entry.path = d.string();
+            entry.inf = inf_name;
+            entry.name = id;
+            pack.drivers.push_back(std::move(entry));
+        }
+    }
+
+    pack.available = !pack.drivers.empty();
+    return pack;
+}
+
+Json::Value build_builtin_drivers_json(const BuiltinDriverPack& pack) {
+    Json::Value out(Json::objectValue);
+    out["available"] = pack.available;
+    out["dir"] = pack.root_dir;
+    out["arch"] = pack.arch;
+    out["source"] = pack.source;
+    out["commit"] = pack.commit;
+    out["hasCert"] = !pack.cert_paths.empty();
+    out["certCount"] = static_cast<Json::UInt64>(pack.cert_paths.size());
+    out["testSigning"] = pack.test_signing;
+    out["realTimeIsUniversal"] = pack.real_time_is_universal;
+    out["count"] = static_cast<Json::UInt64>(pack.drivers.size());
+    Json::Value list(Json::arrayValue);
+    for (const auto& d : pack.drivers) {
+        Json::Value item(Json::objectValue);
+        item["id"] = d.id;
+        item["inf"] = d.inf;
+        item["name"] = d.name;
+        item["rootDevice"] = d.root_device;
+        item["essential"] = d.essential;
+        list.append(std::move(item));
+    }
+    out["drivers"] = std::move(list);
+    return out;
+}
+
+bool contains_ci(const std::string& haystack, const std::string& needle) {
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+    return it != haystack.end();
+}
+
 } // namespace
 
 WindowsOperationService::WindowsOperationService(WindowsOperationContext context)
@@ -1267,14 +1508,24 @@ TaskCompletion WindowsOperationService::execute(
     const Json::Value& request,
     TaskControl& control) {
     const auto action = request["action"].asString();
+    if (action == "list-builtin-drivers") {
+        control.progress({"list_builtin_drivers", "items", 0, std::nullopt});
+        const auto pack = load_builtin_driver_pack(context_.data_dir);
+        Json::Value result(Json::objectValue);
+        result["action"] = action;
+        result["builtinDrivers"] = build_builtin_drivers_json(pack);
+        return TaskCompletion::success(std::move(result));
+    }
     if (action != "list-disk-files" && !available()) {
         return TaskCompletion::failure(ErrorCode::unavailable, "wintool binary is not installed");
     }
     const auto tool = resolved_tool();
+    const bool optimize_sdcard = context_.optimize_sdcard && context_.optimize_sdcard();
+    const auto opt_path = [&](const std::string& p) { return optimized_sdcard_path(p, optimize_sdcard); };
 
     if (action == "inspect-source") {
         control.progress({"inspect_source", "items", 0, std::nullopt});
-        const auto outcome = run_wintool(tool, {"inspect", request["sourcePath"].asString()}, false, control, *stopping_);
+        const auto outcome = run_wintool(tool, {"inspect", opt_path(request["sourcePath"].asString())}, false, control, *stopping_);
         if (outcome.cancelled) return TaskCompletion::cancelled();
         if (outcome.exit_code != 0) {
             return TaskCompletion::failure(map_error_code(outcome), trim_error(outcome, "Failed to inspect Windows source"));
@@ -1384,11 +1635,181 @@ TaskCompletion WindowsOperationService::execute(
         return "/data/local/tmp/droidvm-win-cache";
     };
 
+    struct BuiltinInstallSummary {
+        size_t installed_drivers = 0;
+        bool cert_installed = false;
+        bool test_signing_enabled = false;
+        size_t root_devices_registered = 0;
+    };
+
+    const auto apply_builtin_drivers = [&](
+        const std::string& disk_path,
+        const Json::Value& requested_ids,
+        bool install_cert,
+        bool enable_test_signing,
+        bool register_root_devices,
+        bool set_rtc_universal,
+        bool skip_bcd,
+        BuiltinInstallSummary* summary
+    ) -> std::optional<TaskCompletion> {
+        const auto pack = load_builtin_driver_pack(context_.data_dir);
+        if (!pack.available) {
+            return TaskCompletion::failure(ErrorCode::unavailable, "Built-in Windows driver pack is not available");
+        }
+        std::vector<BuiltinDriverEntry> selected;
+        bool select_all = true;
+        if (requested_ids.isArray() && !requested_ids.empty()) {
+            select_all = false;
+            std::set<std::string> seen;
+            for (const auto& item : requested_ids) {
+                const auto want = item.asString();
+                if (!seen.insert(want).second) continue;
+                auto it = std::find_if(pack.drivers.begin(), pack.drivers.end(),
+                    [&](const BuiltinDriverEntry& d) { return d.id == want; });
+                if (it == pack.drivers.end()) {
+                    return TaskCompletion::failure(ErrorCode::invalid_argument, "Unknown built-in driver id: " + want);
+                }
+                selected.push_back(*it);
+            }
+            if (selected.size() == pack.drivers.size()) {
+                select_all = true;
+            }
+        } else {
+            selected = pack.drivers;
+        }
+        if (selected.empty()) {
+            return TaskCompletion::failure(ErrorCode::invalid_argument, "No built-in drivers selected");
+        }
+
+        if (install_cert && !pack.cert_paths.empty()) {
+            std::vector<std::string> certs_to_install;
+            if (select_all) {
+                certs_to_install = pack.cert_paths;
+            } else {
+                for (const auto& d : selected) {
+                    const std::string& c = !d.cert_path.empty() ? d.cert_path : pack.cert_paths.front();
+                    if (!c.empty() && std::find(certs_to_install.begin(), certs_to_install.end(), c) == certs_to_install.end()) {
+                        certs_to_install.push_back(c);
+                    }
+                }
+            }
+            for (size_t i = 0; i < certs_to_install.size(); ++i) {
+                control.progress({"add_certificate", "items", static_cast<uint64_t>(i), static_cast<uint64_t>(certs_to_install.size())});
+                const auto out = run_wintool(
+                    tool, {"image", "add-certificate", disk_path, certs_to_install[i], "ROOT", "TrustedPublisher"},
+                    false, control, *stopping_);
+                if (out.cancelled) return TaskCompletion::cancelled();
+                if (out.exit_code != 0) {
+                    return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to import built-in driver certificate"));
+                }
+            }
+            if (!certs_to_install.empty()) {
+                control.progress({"add_certificate", "items", static_cast<uint64_t>(certs_to_install.size()), static_cast<uint64_t>(certs_to_install.size())});
+                if (summary) summary->cert_installed = true;
+            }
+        }
+
+        if (select_all && !pack.drivers_dir.empty()) {
+            control.progress({"add_builtin_drivers", "items", 0, static_cast<uint64_t>(selected.size())});
+            const auto out = run_wintool(
+                tool, {"image", "add-driver", disk_path, pack.drivers_dir, "--recurse"},
+                false, control, *stopping_);
+            if (out.cancelled) return TaskCompletion::cancelled();
+            if (out.exit_code != 0) {
+                return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to inject built-in Windows drivers"));
+            }
+            control.progress({"add_builtin_drivers", "items", static_cast<uint64_t>(selected.size()), static_cast<uint64_t>(selected.size())});
+        } else {
+            for (size_t i = 0; i < selected.size(); ++i) {
+                control.progress({"add_builtin_drivers", "items", static_cast<uint64_t>(i), static_cast<uint64_t>(selected.size())});
+                const auto out = run_wintool(
+                    tool, {"image", "add-driver", disk_path, selected[i].path, "--recurse"},
+                    false, control, *stopping_);
+                if (out.cancelled) return TaskCompletion::cancelled();
+                if (out.exit_code != 0) {
+                    return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to inject built-in driver " + selected[i].id));
+                }
+            }
+            control.progress({"add_builtin_drivers", "items", static_cast<uint64_t>(selected.size()), static_cast<uint64_t>(selected.size())});
+        }
+        if (summary) summary->installed_drivers = selected.size();
+
+        if (register_root_devices) {
+            std::vector<std::string> hwids;
+            std::set<std::string> seen_hwid;
+            for (const auto& d : selected) {
+                if (!d.root_device.empty() && seen_hwid.insert(d.root_device).second) {
+                    hwids.push_back(d.root_device);
+                }
+            }
+            for (size_t i = 0; i < hwids.size(); ++i) {
+                control.progress({"add_root_device", "items", static_cast<uint64_t>(i), static_cast<uint64_t>(hwids.size())});
+                const auto out = run_wintool(
+                    tool, {"image", "add-root-device", disk_path, hwids[i]},
+                    false, control, *stopping_);
+                if (out.cancelled) return TaskCompletion::cancelled();
+                if (out.exit_code != 0) {
+                    const std::string combined = out.stderr_text + "\n" + out.stdout_text;
+                    if (!contains_ci(combined, "already has root\\")) {
+                        return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to register root device " + hwids[i]));
+                    }
+                } else if (summary) {
+                    summary->root_devices_registered++;
+                }
+            }
+        }
+
+        if (set_rtc_universal && pack.real_time_is_universal) {
+            const auto out = run_wintool(
+                tool,
+                {"image", "set-registry", disk_path,
+                 "HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation",
+                 "RealTimeIsUniversal", "REG_DWORD", "1"},
+                false, control, *stopping_);
+            if (out.cancelled) return TaskCompletion::cancelled();
+            if (out.exit_code != 0) {
+                return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to configure RealTimeIsUniversal"));
+            }
+        }
+
+        // The VM firmware advertises S0 low power idle, which makes Windows a Modern Standby
+        // system. NDIS then powers an idle NetKVM adapter down even with the screen on, and
+        // nothing can wake it: the driver has no wake patterns and the VM has no PCIe PME on
+        // ARM. Turn off only that state; hibernation and fast startup stay available.
+        const bool has_netkvm = std::any_of(selected.begin(), selected.end(), [](const BuiltinDriverEntry& d) {
+            return contains_ci(d.id, "netkvm") || contains_ci(d.inf, "netkvm");
+        });
+        if (has_netkvm) {
+            const auto out = run_wintool(
+                tool,
+                {"image", "set-registry", disk_path,
+                 "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power",
+                 "PlatformAoAcOverride", "REG_DWORD", "0"},
+                false, control, *stopping_);
+            if (out.cancelled) return TaskCompletion::cancelled();
+            if (out.exit_code != 0) {
+                return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to configure PlatformAoAcOverride"));
+            }
+        }
+
+        if (enable_test_signing && pack.test_signing && !skip_bcd) {
+            const auto out = run_wintool(
+                tool, {"bcd", "set", disk_path, "{default}", "testsigning", "on"},
+                false, control, *stopping_);
+            if (out.cancelled) return TaskCompletion::cancelled();
+            if (out.exit_code != 0) {
+                return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to enable BCD testsigning"));
+            }
+            if (summary) summary->test_signing_enabled = true;
+        }
+        return std::nullopt;
+    };
+
     const auto apply_post_build_personalization = [&](const std::string& disk_path) -> std::optional<TaskCompletion> {
         TempDirGuard tmp;
         std::string unattend_file;
         if (request["unattendPath"].isString() && !request["unattendPath"].asString().empty()) {
-            unattend_file = request["unattendPath"].asString();
+            unattend_file = opt_path(request["unattendPath"].asString());
         } else if (request["unattendXml"].isString() && !request["unattendXml"].asString().empty()) {
             try {
                 tmp.path = make_temp_dir(resolve_cache_root(), "unattend");
@@ -1411,14 +1832,31 @@ TaskCompletion WindowsOperationService::execute(
                 return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to apply unattend.xml"));
             }
         }
+        bool builtin_enabled_testsigning = false;
+        if (request.get("installBuiltinDrivers", false).asBool()) {
+            BuiltinInstallSummary builtin_summary;
+            if (auto err = apply_builtin_drivers(
+                    disk_path,
+                    request["builtinDriverIds"],
+                    true,
+                    true,
+                    true,
+                    true,
+                    request.get("dataOnly", false).asBool(),
+                    &builtin_summary);
+                err.has_value()) {
+                return err;
+            }
+            builtin_enabled_testsigning = builtin_summary.test_signing_enabled;
+        }
         std::vector<std::string> all_drivers;
         if (request["driverPath"].isString() && !request["driverPath"].asString().empty()) {
-            all_drivers.push_back(request["driverPath"].asString());
+            all_drivers.push_back(opt_path(request["driverPath"].asString()));
         }
         if (request["driverPaths"].isArray()) {
             for (const auto& dp : request["driverPaths"]) {
                 if (dp.isString() && !dp.asString().empty()) {
-                    all_drivers.push_back(dp.asString());
+                    all_drivers.push_back(opt_path(dp.asString()));
                 }
             }
         }
@@ -1449,7 +1887,7 @@ TaskCompletion WindowsOperationService::execute(
             }
             return std::nullopt;
         };
-        if (request.get("bcdTestSigning", false).asBool() && !request.get("dataOnly", false).asBool()) {
+        if (request.get("bcdTestSigning", false).asBool() && !request.get("dataOnly", false).asBool() && !builtin_enabled_testsigning) {
             if (auto err = apply_bcd_elem("{default}", "testsigning", "on"); err.has_value()) return err;
         }
         if (request.get("bcdNoIntegrityChecks", false).asBool() && !request.get("dataOnly", false).asBool()) {
@@ -1543,12 +1981,13 @@ TaskCompletion WindowsOperationService::execute(
 
     if (action == "catalog-download") {
         const auto out_dir = request["outputDir"].asString();
+        const auto io_out_dir = opt_path(out_dir);
         std::error_code ec;
-        std::filesystem::create_directories(out_dir, ec);
+        std::filesystem::create_directories(io_out_dir, ec);
         if (ec) {
             return TaskCompletion::failure(ErrorCode::unavailable, "Failed to create output directory: " + ec.message());
         }
-        std::vector<std::string> args{"catalog", "download", request["updateId"].asString(), out_dir};
+        std::vector<std::string> args{"catalog", "download", request["updateId"].asString(), io_out_dir};
         if (request.get("extract", false).asBool()) args.push_back("--extract");
         control.progress({"catalog_download", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, false, control, *stopping_);
@@ -1570,7 +2009,7 @@ TaskCompletion WindowsOperationService::execute(
 
     if (action == "plan-disk") {
         control.progress({"plan_disk", "items", 0, std::nullopt});
-        std::vector<std::string> args{"plan", request["sourcePath"].asString()};
+        std::vector<std::string> args{"plan", opt_path(request["sourcePath"].asString())};
         if (request["index"].isUInt()) {
             args.push_back("--index");
             args.push_back(std::to_string(request["index"].asUInt()));
@@ -1618,7 +2057,7 @@ TaskCompletion WindowsOperationService::execute(
         std::optional<DiskBinding> plan_binding;
         std::vector<std::string> args{"uup", "servicing-plan"};
         if (request["diskId"].isString() && !request["diskId"].asString().empty()) {
-            plan_binding.emplace(bind_registered_disk(context_.configuration, caller, request["diskId"].asString(), false));
+            plan_binding.emplace(bind_registered_disk(context_.configuration, caller, request["diskId"].asString(), false, optimize_sdcard));
             args.push_back("--disk");
             args.push_back(plan_binding->path);
         }
@@ -1659,6 +2098,7 @@ TaskCompletion WindowsOperationService::execute(
     if (action == "uup-build") {
         const auto output_kind = request["outputKind"].asString();
         const auto output_path = request["outputPath"].asString();
+        const auto io_output_path = opt_path(output_path);
         const std::string cache_dir = !context_.cache_dir.empty()
             ? context_.cache_dir
             : (!context_.data_dir.empty() ? path_join(context_.data_dir, "cache/uup") : std::string("/data/local/tmp/droidvm-uup-cache"));
@@ -1667,6 +2107,7 @@ TaskCompletion WindowsOperationService::execute(
         if (ec) {
             return TaskCompletion::failure(ErrorCode::unavailable, "Failed to create UUP cache directory: " + ec.message());
         }
+        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
 
         if (output_kind == "iso" || output_kind == "wim" || output_kind == "esd") {
             std::vector<std::string> args{
@@ -1675,7 +2116,7 @@ TaskCompletion WindowsOperationService::execute(
                 "--architecture", request["architecture"].asString(),
                 "--language", request["language"].asString(),
                 "--edition", request["edition"].asString(),
-                "--output", output_path,
+                "--output", io_output_path,
                 "--format", output_kind,
                 "--allow-http",
             };
@@ -1692,7 +2133,7 @@ TaskCompletion WindowsOperationService::execute(
             control.progress({"uup_" + output_kind, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
             if (outcome.cancelled) {
-                unlink(output_path.c_str());
+                unlink(io_output_path.c_str());
                 return TaskCompletion::cancelled();
             }
             if (outcome.exit_code != 0) {
@@ -1704,6 +2145,7 @@ TaskCompletion WindowsOperationService::execute(
                 }
                 return TaskCompletion::failure(map_error_code(outcome), err);
             }
+            publish_output(io_output_path, context_.log);
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
@@ -1717,7 +2159,7 @@ TaskCompletion WindowsOperationService::execute(
         }
 
         const bool needs_convert = (output_kind == "vhd" || output_kind == "vhdx");
-        const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
+        const std::string build_target = needs_convert ? (io_output_path + ".tmp.qcow2") : io_output_path;
         const std::string wintool_fmt = (output_kind == "raw") ? "raw" : "qcow2";
         if (needs_convert) unlink(build_target.c_str());
 
@@ -1768,10 +2210,11 @@ TaskCompletion WindowsOperationService::execute(
         }
         if (needs_convert) {
             auto conv_err = convert_disk_with_qemu_img(
-                context_.data_dir, "qcow2", build_target, output_kind, output_path, control, *stopping_);
+                context_.data_dir, "qcow2", build_target, output_kind, io_output_path, control, *stopping_);
             unlink(build_target.c_str());
             if (conv_err.has_value()) return std::move(*conv_err);
         }
+        publish_output(io_output_path, context_.log);
         Json::Value result(Json::objectValue);
         result["action"] = action;
         result["outputPath"] = output_path;
@@ -1784,19 +2227,22 @@ TaskCompletion WindowsOperationService::execute(
 
     if (action == "build-disk") {
         const auto output_path = request["outputPath"].asString();
+        const auto io_output_path = opt_path(output_path);
+        const auto io_source_path = opt_path(request["sourcePath"].asString());
         const auto fmt = request["format"].asString();
+        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
         if (fmt == "wim" || fmt == "esd" || fmt == "iso") {
             std::vector<std::string> args{
                 "build",
-                request["sourcePath"].asString(),
+                io_source_path,
                 "--index", std::to_string(request["index"].asUInt()),
-                "--output", output_path,
+                "--output", io_output_path,
                 "--format", fmt,
             };
             control.progress({"export_" + fmt, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
             if (outcome.cancelled) {
-                unlink(output_path.c_str());
+                unlink(io_output_path.c_str());
                 return TaskCompletion::cancelled();
             }
             if (outcome.exit_code != 0) {
@@ -1808,6 +2254,7 @@ TaskCompletion WindowsOperationService::execute(
                 }
                 return TaskCompletion::failure(map_error_code(outcome), err);
             }
+            publish_output(io_output_path, context_.log);
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
@@ -1821,13 +2268,13 @@ TaskCompletion WindowsOperationService::execute(
         }
 
         const bool needs_convert = (fmt == "vhd" || fmt == "vhdx");
-        const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
+        const std::string build_target = needs_convert ? (io_output_path + ".tmp.qcow2") : io_output_path;
         const std::string wintool_fmt = needs_convert ? "qcow2" : fmt;
         if (needs_convert) unlink(build_target.c_str());
 
         std::vector<std::string> args{
             "build",
-            request["sourcePath"].asString(),
+            io_source_path,
             "--output", build_target,
             "--index", std::to_string(request["index"].asUInt()),
             "--size-mib", std::to_string(request["sizeMib"].asUInt()),
@@ -1856,10 +2303,11 @@ TaskCompletion WindowsOperationService::execute(
         }
         if (needs_convert) {
             auto conv_err = convert_disk_with_qemu_img(
-                context_.data_dir, "qcow2", build_target, fmt, output_path, control, *stopping_);
+                context_.data_dir, "qcow2", build_target, fmt, io_output_path, control, *stopping_);
             unlink(build_target.c_str());
             if (conv_err.has_value()) return std::move(*conv_err);
         }
+        publish_output(io_output_path, context_.log);
         Json::Value result(Json::objectValue);
         result["action"] = action;
         result["outputPath"] = output_path;
@@ -1880,13 +2328,15 @@ TaskCompletion WindowsOperationService::execute(
         const bool has_disk = request["diskId"].isString() && !request["diskId"].asString().empty();
         std::optional<DiskBinding> bcd_binding;
         std::string target_path;
+        std::string logical_bcd_path;
         if (has_disk) {
             bcd_binding.emplace(bind_registered_disk(
                 context_.configuration, caller, request["diskId"].asString(),
-                action != "inspect-bcd" && action != "bcd-export"));
+                action != "inspect-bcd" && action != "bcd-export", optimize_sdcard));
             target_path = bcd_binding->path;
         } else {
-            target_path = request["bcdPath"].asString();
+            logical_bcd_path = request["bcdPath"].asString();
+            target_path = opt_path(logical_bcd_path);
         }
         if (action == "inspect-bcd") {
             control.progress({"inspect_bcd", "items", 0, 1});
@@ -1903,7 +2353,7 @@ TaskCompletion WindowsOperationService::execute(
             Json::Value result(Json::objectValue);
             result["action"] = action;
             if (has_disk) result["diskId"] = request["diskId"].asString();
-            else result["bcdPath"] = target_path;
+            else result["bcdPath"] = logical_bcd_path;
             result["bcdObjects"] = build_bcd_objects(bcd_json);
             return TaskCompletion::success(std::move(result));
         }
@@ -2047,7 +2497,7 @@ TaskCompletion WindowsOperationService::execute(
             Json::Value result(Json::objectValue);
             result["action"] = action;
             if (has_disk) result["diskId"] = request["diskId"].asString();
-            else result["bcdPath"] = target_path;
+            else result["bcdPath"] = logical_bcd_path;
             result["createdGuid"] = created_guid;
             result["message"] = "Created BCD entry " + created_guid;
             return TaskCompletion::success(std::move(result));
@@ -2076,7 +2526,7 @@ TaskCompletion WindowsOperationService::execute(
             else if (mode == "addlast") bcd_args.push_back("--addlast");
             else if (mode == "remove") bcd_args.push_back("--remove");
         } else if (action == "bcd-export") {
-            const auto out_path = request["outputPath"].asString();
+            const auto out_path = opt_path(request["outputPath"].asString());
             std::filesystem::path parent = std::filesystem::path(out_path).parent_path();
             if (!parent.empty()) {
                 std::error_code ec;
@@ -2084,7 +2534,7 @@ TaskCompletion WindowsOperationService::execute(
             }
             bcd_args = {"bcd", "export", target_path, out_path};
         } else if (action == "bcd-import") {
-            bcd_args = {"bcd", "import", target_path, request["inputPath"].asString()};
+            bcd_args = {"bcd", "import", target_path, opt_path(request["inputPath"].asString())};
         } else {
             bcd_args = {"bcd", "delete", target_path, request["object"].asString()};
         }
@@ -2097,7 +2547,7 @@ TaskCompletion WindowsOperationService::execute(
         Json::Value result(Json::objectValue);
         result["action"] = action;
         if (has_disk) result["diskId"] = request["diskId"].asString();
-        else result["bcdPath"] = target_path;
+        else result["bcdPath"] = logical_bcd_path;
         if (action == "bcd-export") result["outputPath"] = request["outputPath"].asString();
         Json::Value parsed;
         if (parse_json_object(outcome.stdout_text, parsed)) {
@@ -2124,7 +2574,7 @@ TaskCompletion WindowsOperationService::execute(
                           action != "get-system-state" && action != "get-default-associations" &&
                           action != "reg-list" &&
                           !is_readonly_component && !is_readonly_remove_pkg;
-    const auto binding = bind_registered_disk(context_.configuration, caller, disk_id, writable);
+    const auto binding = bind_registered_disk(context_.configuration, caller, disk_id, writable, optimize_sdcard);
 
     if (action == "driver-info") {
         control.progress({"driver_info", "items", 0, std::nullopt});
@@ -2262,8 +2712,9 @@ TaskCompletion WindowsOperationService::execute(
         const std::string partition = request.get("partition", "windows").asString();
         const std::string file_path = request["path"].asString();
         const std::string out_path = request["outputPath"].asString();
+        const std::string io_out_path = opt_path(out_path);
         try {
-            const uint64_t written = extract_windows_disk_file(binding.path, partition, file_path, out_path);
+            const uint64_t written = extract_windows_disk_file(binding.path, partition, file_path, io_out_path);
             Json::Value payload(Json::objectValue);
             payload["partition"] = partition;
             payload["path"] = file_path;
@@ -2442,11 +2893,36 @@ TaskCompletion WindowsOperationService::execute(
         return TaskCompletion::success(std::move(result));
     }
 
+    if (action == "install-builtin-drivers") {
+        BuiltinInstallSummary summary;
+        const bool install_cert = request.get("installCert", true).asBool();
+        const bool enable_ts = request.get("enableTestSigning", true).asBool();
+        const bool reg_root = request.get("registerRootDevices", true).asBool();
+        const bool set_rtc = request.get("setRtcUniversal", true).asBool();
+        if (auto err = apply_builtin_drivers(
+                binding.path, request["driverIds"],
+                install_cert, enable_ts, reg_root, set_rtc, false, &summary);
+            err.has_value()) {
+            return *err;
+        }
+        Json::Value result(Json::objectValue);
+        result["action"] = action;
+        result["diskId"] = disk_id;
+        result["message"] = "Installed built-in Windows drivers (" + std::to_string(summary.installed_drivers) + ")";
+        Json::Value payload(Json::objectValue);
+        payload["installedCount"] = static_cast<Json::UInt64>(summary.installed_drivers);
+        payload["certInstalled"] = summary.cert_installed;
+        payload["testSigningEnabled"] = summary.test_signing_enabled;
+        payload["rootDevicesRegistered"] = static_cast<Json::UInt64>(summary.root_devices_registered);
+        result["payload"] = std::move(payload);
+        return TaskCompletion::success(std::move(result));
+    }
+
     TempDirGuard driver_extract_guard;
     std::vector<std::string> args;
     if (action == "add-driver") {
         const bool stage_only = request.get("stageOnly", false).asBool();
-        std::string driver_path = request["driverPath"].asString();
+        std::string driver_path = opt_path(request["driverPath"].asString());
         bool recurse = request.get("recurse", false).asBool();
         if (is_driver_archive_path(driver_path)) {
             control.progress({"extract_driver", "items", 0, std::nullopt});
@@ -2469,7 +2945,7 @@ TaskCompletion WindowsOperationService::execute(
         args = {"image", "remove-driver", binding.path};
         for (const auto& name : request["publishedNames"]) args.push_back(name.asString());
     } else if (action == "export-driver") {
-        const auto out_dir = request["outputDir"].asString();
+        const auto out_dir = opt_path(request["outputDir"].asString());
         std::error_code ec;
         std::filesystem::create_directories(out_dir, ec);
         if (ec) {
@@ -2490,7 +2966,7 @@ TaskCompletion WindowsOperationService::execute(
             args.push_back(request["language"].asString());
         }
     } else if (action == "add-capability") {
-        args = {"image", "add-capability", binding.path, request["name"].asString(), request["sourceDir"].asString()};
+        args = {"image", "add-capability", binding.path, request["name"].asString(), opt_path(request["sourceDir"].asString())};
     } else if (action == "list-features") {
         args = {"image", "features", binding.path};
     } else if (action == "feature-info") {
@@ -2504,15 +2980,15 @@ TaskCompletion WindowsOperationService::execute(
     } else if (action == "package-info") {
         args = {"image", "package-info", binding.path, request["name"].asString()};
     } else if (action == "add-package") {
-        args = {"image", "add-package", binding.path, request["packagePath"].asString()};
+        args = {"image", "add-package", binding.path, opt_path(request["packagePath"].asString())};
     } else if (action == "remove-package") {
         args = {"image", "remove-package", binding.path, request["name"].asString()};
         if (request.get("planOnly", false).asBool()) args.push_back("--plan");
     } else if (action == "add-appx") {
-        args = {"image", "add-appx", binding.path, request["bundlePath"].asString()};
+        args = {"image", "add-appx", binding.path, opt_path(request["bundlePath"].asString())};
         if (request["licensePath"].isString() && !request["licensePath"].asString().empty()) {
             args.push_back("--license");
-            args.push_back(request["licensePath"].asString());
+            args.push_back(opt_path(request["licensePath"].asString()));
         } else {
             args.push_back("--skip-license");
         }
@@ -2523,7 +2999,7 @@ TaskCompletion WindowsOperationService::execute(
         args = {"image", "optimize-appx", binding.path};
     } else if (action == "set-appx-data-file") {
         args = {"image", "set-appx-data-file", binding.path,
-                request["packageName"].asString(), request["dataPath"].asString()};
+                request["packageName"].asString(), opt_path(request["dataPath"].asString())};
     } else if (action == "set-nonremovable-app") {
         args = {"image", "set-nonremovable-app", binding.path,
                 request["packageFamily"].asString(), request["nonremovable"].asBool() ? "1" : "0"};
@@ -2571,23 +3047,23 @@ TaskCompletion WindowsOperationService::execute(
                 request["key"].asString(), request["name"].asString(),
                 request["valueType"].asString(), request["data"].asString()};
     } else if (action == "add-certificate") {
-        args = {"image", "add-certificate", binding.path, request["certPath"].asString()};
+        args = {"image", "add-certificate", binding.path, opt_path(request["certPath"].asString())};
         for (const auto& store : request["stores"]) args.push_back(store.asString());
     } else if (action == "set-unattend") {
-        args = {"image", "set-unattend", binding.path, request["unattendPath"].asString()};
+        args = {"image", "set-unattend", binding.path, opt_path(request["unattendPath"].asString())};
     } else if (action == "apply-unattend") {
-        args = {"image", "apply-unattend", binding.path, request["unattendPath"].asString()};
+        args = {"image", "apply-unattend", binding.path, opt_path(request["unattendPath"].asString())};
     } else if (action == "reset-specialize") {
         args = {"image", "reset-specialize", binding.path};
     } else if (action == "get-default-associations") {
         args = {"image", "default-app-associations", binding.path};
     } else if (action == "import-default-associations") {
-        args = {"image", "import-default-app-associations", binding.path, request["filePath"].asString()};
+        args = {"image", "import-default-app-associations", binding.path, opt_path(request["filePath"].asString())};
     } else if (action == "remove-default-associations") {
         args = {"image", "remove-default-app-associations", binding.path};
     } else if (action == "disk-fs-write") {
         args = {"fs", "put", binding.path, request["partition"].asString(),
-                request["sourcePath"].asString(), request["path"].asString(), "--overwrite"};
+                opt_path(request["sourcePath"].asString()), request["path"].asString(), "--overwrite"};
     } else if (action == "disk-fs-mkdir") {
         args = {"fs", "mkdir", binding.path, request["partition"].asString(),
                 request["path"].asString(), "--parents"};

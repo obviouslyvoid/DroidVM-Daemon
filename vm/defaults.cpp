@@ -23,7 +23,6 @@ Json::Value new_vm_defaults(const std::string& data_dir, const std::string& hype
     std::string selected = hypervisor;
     for (auto& ch : selected) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     row["hypervisor"] = selected;
-    row["protected_vm"] = hypervisor == "GUNYAH" ? "pseudo_unprotected" : "protected_normal";
     std::string root = data_dir;
     while (root.size() > 1 && root.back() == '/') root.pop_back();
     row["boot"]["linux"]["kernel"] = root + "/usr/share/droidvm/vmlinuz";
@@ -37,6 +36,9 @@ Json::Value new_vm_defaults(const std::string& data_dir, const std::string& hype
     for (const auto& entry : table["gunyah"])
         for (const auto& model : entry["socs"])
             if (model.asString() == soc) capabilities = entry["capabilities"];
+    // Hosts with native unprotected Gunyah VMs need no pseudo-unprotected workaround.
+    row["protected_vm"] = hypervisor == "GUNYAH" && !capabilities.get("unprotected", false).asBool()
+        ? "pseudo_unprotected" : "protected_normal";
     row["prepare_lend_mthp"] = "chunked";
     for (const auto& [flag, mode] : {std::pair{"no_mthp", "disabled"},
             std::pair{"mthp_chunked", "chunked"}, std::pair{"mthp_single", "single"}})

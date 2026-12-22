@@ -16,6 +16,9 @@ int main() {
         require(gunyah["id"].asString().size() == 36 && gunyah["id"] != kvm["id"], "fresh UUIDs");
         require(gunyah["created_at"].asInt64() > 0 && gunyah["name"] == "", "draft identity");
         require(gunyah["hypervisor"] == "gunyah" && gunyah["protected_vm"] == "pseudo_unprotected", "Gunyah protection");
+        for (const auto* soc : {"SM8950", "SM8975"})
+            require(droidvm::vm::new_vm_defaults("/test/app", "GUNYAH", soc)["protected_vm"] == "protected_normal",
+                "native unprotected Gunyah");
         require(kvm["protected_vm"] == "protected_normal" && gz["hypervisor"] == "geniezone", "hardware defaults");
         require(gunyah["prepare_lend_mthp"] == "single" && kvm["prepare_lend_mthp"] == "chunked"
             && gz["prepare_lend_mthp"] == "chunked", "SoC capability selection");

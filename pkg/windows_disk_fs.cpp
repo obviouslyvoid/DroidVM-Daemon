@@ -116,45 +116,72 @@ std::string join_win_path(const std::vector<std::string>& parts, const std::stri
 
 class VirtualDisk {
 public:
-    explicit VirtualDisk(const std::string& path) {
+    explicit VirtualDisk(const std::string& path, int depth = 0) {
+        if (depth >= 32) throw std::runtime_error("QCOW2 backing chain is too deep");
         fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) throw std::runtime_error("Cannot open disk image");
-        off_t end = ::lseek(fd_, 0, SEEK_END);
-        if (end <= 0) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("Disk image is empty");
-        }
-        file_size_ = static_cast<uint64_t>(end);
-        virtual_size_ = file_size_;
+        try {
+            off_t end = ::lseek(fd_, 0, SEEK_END);
+            if (end <= 0) throw std::runtime_error("Disk image is empty");
+            file_size_ = static_cast<uint64_t>(end);
+            virtual_size_ = file_size_;
 
-        uint8_t hdr[72]{};
-        if (file_size_ >= sizeof(hdr) && pread_exact(0, hdr, sizeof(hdr)) &&
-            std::memcmp(hdr, "QFI\xfb", 4) == 0) {
-            uint32_t ver = be32(hdr + 4);
-            if (ver != 2 && ver != 3) throw std::runtime_error("Unsupported QCOW2 version");
-            uint64_t backing_off = be64(hdr + 8);
-            uint32_t backing_sz = be32(hdr + 16);
-            if (backing_off != 0 || backing_sz != 0)
-                throw std::runtime_error("Overlay QCOW2 with backing file is not supported for browsing");
-            uint32_t crypt = be32(hdr + 32);
-            if (crypt != 0) throw std::runtime_error("Encrypted QCOW2 is not supported");
-            cluster_bits_ = be32(hdr + 20);
-            if (cluster_bits_ < 9 || cluster_bits_ > 21)
-                throw std::runtime_error("Invalid QCOW2 cluster size");
-            cluster_size_ = 1ULL << cluster_bits_;
-            l2_entries_ = cluster_size_ / 8;
-            virtual_size_ = be64(hdr + 24);
-            l1_size_ = be32(hdr + 36);
-            l1_offset_ = be64(hdr + 40);
-            if (l1_size_ == 0 || l1_size_ > (1u << 22))
-                throw std::runtime_error("Invalid QCOW2 L1 table");
-            l1_.resize(l1_size_);
-            std::vector<uint8_t> raw_l1(static_cast<size_t>(l1_size_) * 8);
-            if (!pread_exact(l1_offset_, raw_l1.data(), raw_l1.size()))
-                throw std::runtime_error("Failed to read QCOW2 L1 table");
-            for (uint32_t i = 0; i < l1_size_; ++i) l1_[i] = be64(raw_l1.data() + static_cast<size_t>(i) * 8);
-            is_qcow2_ = true;
+            uint8_t hdr[72]{};
+            if (file_size_ >= sizeof(hdr) && pread_exact(0, hdr, sizeof(hdr)) &&
+                std::memcmp(hdr, "QFI\xfb", 4) == 0) {
+                uint32_t ver = be32(hdr + 4);
+                if (ver != 2 && ver != 3) throw std::runtime_error("Unsupported QCOW2 version");
+                uint32_t crypt = be32(hdr + 32);
+                if (crypt != 0) throw std::runtime_error("Encrypted QCOW2 is not supported");
+                cluster_bits_ = be32(hdr + 20);
+                if (cluster_bits_ < 9 || cluster_bits_ > 21)
+                    throw std::runtime_error("Invalid QCOW2 cluster size");
+                cluster_size_ = 1ULL << cluster_bits_;
+                l2_entries_ = cluster_size_ / 8;
+                virtual_size_ = be64(hdr + 24);
+                l1_size_ = be32(hdr + 36);
+                l1_offset_ = be64(hdr + 40);
+                if (l1_size_ == 0 || l1_size_ > (1u << 22))
+                    throw std::runtime_error("Invalid QCOW2 L1 table");
+                uint64_t backing_off = be64(hdr + 8);
+                uint32_t backing_sz = be32(hdr + 16);
+                if (backing_off != 0 || backing_sz != 0) {
+                    if (backing_off < sizeof(hdr) || backing_sz == 0 || backing_sz > 1023 ||
+                        backing_off + backing_sz > cluster_size_) {
+                        throw std::runtime_error("Invalid QCOW2 backing file header");
+                    }
+                    std::string backing_raw(backing_sz, '\0');
+                    if (!pread_exact(backing_off, reinterpret_cast<uint8_t*>(backing_raw.data()), backing_sz) ||
+                        backing_raw.find('\0') != std::string::npos) {
+                        throw std::runtime_error("Failed to read QCOW2 backing file path");
+                    }
+                    std::filesystem::path backing_path(backing_raw);
+                    if (backing_path.is_relative()) {
+                        backing_path = std::filesystem::path(path).parent_path() / backing_path;
+                    } else if (path.starts_with("/data/media/")) {
+                        constexpr std::string_view emulated = "/storage/emulated/";
+                        constexpr std::string_view sdcard = "/sdcard/";
+                        if (backing_raw.starts_with(emulated)) {
+                            backing_path = "/data/media/" + backing_raw.substr(emulated.size());
+                        } else if (backing_raw.starts_with(sdcard)) {
+                            backing_path = "/data/media/0/" + backing_raw.substr(sdcard.size());
+                        }
+                    }
+                    backing_ = std::make_unique<VirtualDisk>(backing_path.lexically_normal().string(), depth + 1);
+                }
+                l1_.resize(l1_size_);
+                std::vector<uint8_t> raw_l1(static_cast<size_t>(l1_size_) * 8);
+                if (!pread_exact(l1_offset_, raw_l1.data(), raw_l1.size()))
+                    throw std::runtime_error("Failed to read QCOW2 L1 table");
+                for (uint32_t i = 0; i < l1_size_; ++i) l1_[i] = be64(raw_l1.data() + static_cast<size_t>(i) * 8);
+                is_qcow2_ = true;
+            }
+        } catch (...) {
+            if (fd_ >= 0) {
+                ::close(fd_);
+                fd_ = -1;
+            }
+            throw;
         }
     }
 
@@ -180,6 +207,13 @@ public:
             }
             return;
         }
+        auto read_unallocated = [&](uint64_t cur, uint8_t* dst, size_t chunk) {
+            if (backing_) {
+                backing_->read(cur, dst, chunk);
+            } else {
+                std::memset(dst, 0, chunk);
+            }
+        };
         size_t done = 0;
         while (done < len) {
             uint64_t cur = offset + done;
@@ -190,13 +224,13 @@ public:
             uint64_t l1_idx = cluster_idx / l2_entries_;
             uint64_t l2_idx = cluster_idx % l2_entries_;
             if (l1_idx >= l1_.size()) {
-                std::memset(buf + done, 0, chunk);
+                read_unallocated(cur, buf + done, chunk);
                 done += chunk;
                 continue;
             }
             uint64_t l2_off = l1_[static_cast<size_t>(l1_idx)] & 0x00fffffffffffe00ULL;
             if (l2_off == 0) {
-                std::memset(buf + done, 0, chunk);
+                read_unallocated(cur, buf + done, chunk);
                 done += chunk;
                 continue;
             }
@@ -206,14 +240,14 @@ public:
                 throw std::runtime_error("Compressed QCOW2 clusters are not supported for browsing");
             }
             if ((entry & 1ULL) != 0) {
-                // Zero-flagged cluster (QCOW2 v3)
+                // Zero-flagged cluster (QCOW2 v3): must not fall through to backing.
                 std::memset(buf + done, 0, chunk);
                 done += chunk;
                 continue;
             }
             uint64_t host_cluster = entry & 0x00fffffffffffe00ULL;
             if (host_cluster == 0) {
-                std::memset(buf + done, 0, chunk);
+                read_unallocated(cur, buf + done, chunk);
             } else if (!pread_exact(host_cluster + in_cluster, buf + done, chunk)) {
                 throw std::runtime_error("Failed to read QCOW2 cluster");
             }
@@ -258,6 +292,7 @@ private:
     uint64_t l1_offset_ = 0;
     std::vector<uint64_t> l1_;
     mutable std::map<uint64_t, std::vector<uint64_t>> l2_cache_;
+    std::unique_ptr<VirtualDisk> backing_;
 };
 
 struct PartitionSlice {
