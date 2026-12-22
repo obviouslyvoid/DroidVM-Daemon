@@ -455,7 +455,13 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
             const auto line = handle->read_line(1s);
             if (!line) continue;
             if (line->empty()) break;
-            if (line->starts_with("progress ")) { set_progress(line->substr(9)); continue; }
+            if (line->starts_with("progress ")) {
+                std::lock_guard lock(mutex);
+                progress = line->substr(9);
+                // Everything but a VM exit means the sentinel has begun restoring by itself.
+                if (phase == Phase::stopped && progress != "vm-exited") { phase = Phase::restoring; changed.notify_all(); }
+                continue;
+            }
             if (*line == "restored" || line->starts_with("failed ")) { outcome = *line; break; }
         }
         std::lock_guard lock(mutex);
@@ -707,6 +713,10 @@ struct Lease final : vm::AndroidDisplayLease {
         if (impl->sentinel && impl->phase == AndroidDisplayService::Impl::Phase::stopped) {
             impl->sentinel->send("watch " + std::to_string(pid) + "|" + crosvm_bin + "|" + control_socket);
         }
+    }
+    bool held() const override {
+        std::lock_guard lock(impl->mutex);
+        return impl->sentinel && impl->phase == AndroidDisplayService::Impl::Phase::stopped;
     }
     ~Lease() override {
         std::lock_guard lock(impl->mutex);

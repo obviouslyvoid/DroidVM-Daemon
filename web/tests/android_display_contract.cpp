@@ -537,9 +537,27 @@ int main() {
             check(f.finish(api, f.request("manual-restore", "restore", owned))["errorCode"] == "CONFLICT", "manual restore refused for a VM session");
             try { f.service->acquire("vm-b", "Other"); throw std::runtime_error("second lease granted"); }
             catch (const std::runtime_error& error) { check(std::string(error.what()).find("already") != std::string::npos, "second lease reason"); }
+            // A guest reboot: the VMM goes away, the panel stays ours for the next one.
+            f.sentinels[0]->push("progress vm-exited");
+            std::this_thread::sleep_for(100ms);
+            check(lease->held() && api.read(admin)["state"] == "stopped", "a VMM exit keeps the lease");
+            lease->watch(556, "/bin/crosvm", "/run/vm.sock");
+            check(f.sentinels[0]->commands.back() == "watch 556|/bin/crosvm|/run/vm.sock", "the same sentinel watches the next VMM");
             lease.reset();
             const auto restored = f.wait_state(api, "android");
             check(restored["lastRestore"]["ok"] == true && f.sentinels[0]->commands.back() == "restore", "release restores through the sentinel");
+        }
+        {
+            // The volume-button rescue: the sentinel restores by itself and the lease is lost at once.
+            Fixture f; auto api = f.api();
+            auto lease = f.service->acquire("vm-a", "Windows");
+            check(lease->held(), "fresh lease held");
+            f.sentinels[0]->push("progress volume-combo");
+            f.wait_state(api, "restoring");
+            check(!lease->held(), "a rescue ends the lease before Android is back");
+            f.sentinels[0]->push("restored");
+            f.wait_state(api, "android");
+            check(!lease->held(), "a restored session is not held");
         }
         {
             // Preconditions: dark panel and unverified watchdog refuse before any mutation.

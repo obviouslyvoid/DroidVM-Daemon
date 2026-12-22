@@ -223,7 +223,7 @@ private:
     std::vector<std::string> sockets_; // QEMU chardev sockets removed at cleanup
     std::vector<Serial> serials_;
     std::vector<std::string> acm_owners_; // ResolvedSerial.acmDevPath holders
-    std::unique_ptr<AndroidDisplayLease> android_display_; // state_mutex_; held while crosvm owns the panel
+    std::unique_ptr<AndroidDisplayLease> android_display_; // state_mutex_; held while crosvm owns the panel, retained across reboot
     InputBridge input_;
     std::shared_ptr<GnssPort> gnss_port_; // state_mutex_; registered with context_.gnss while crosvm runs
     network::SwitchRuntime::Allocation identity_;
@@ -253,7 +253,8 @@ private:
                                      bool allow_uncertain = false); // lifecycle lock held
     bool control_transition(std::optional<Observation> expected, State from, State to, const std::string& command);
     void release_disks();
-    void cleanup_backend();
+    void cleanup_backend(bool keep_panel = false);
+    void release_panel();
     void read_stream(int fd, std::string name, bool also_stdio);
     const Serial& console_serial(const std::string& stream, const Observation& expected) const; // state_mutex_ held
     void require_display(const Observation& expected) const; // state_mutex_ held

@@ -798,7 +798,12 @@ void VmRuntime::run() {
     // precedes guest allocation and crosvm's preflight finds no DRM master.
     try {
         bool panel_owned = false;
-        { std::lock_guard lock(state_mutex_); panel_owned = static_cast<bool>(android_display_); }
+        {
+            std::lock_guard lock(state_mutex_);
+            panel_owned = static_cast<bool>(android_display_);
+            // Retained across a guest reboot: the rescue may have ended the session meanwhile.
+            if (panel_owned && !android_display_->held()) throw std::runtime_error("Android took the display back while the VM was restarting");
+        }
         if (!panel_owned && config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "CROSVM" && crosvm_kms_screen(config)) {
             if (!context_.android_display) throw std::runtime_error("Android display takeover is not available in this daemon");
             const bool default_stop_zygote = (access("/sys/module/sgpu", F_OK) == 0);
@@ -867,9 +872,12 @@ void VmRuntime::run() {
         }
     }
     if (stopped_by_user_ && code != 0) exit_code_ = 0;
+    const bool relaunch = restart && !stopped_by_user_ && !context_.shutting_down();
     cleanup_taps();
-    cleanup_backend();
-    if (restart && !stopped_by_user_ && !context_.shutting_down()) {
+    // Android needs far longer to come back than the relaunch waits, and could not
+    // be stopped again meanwhile: keep the panel until the VM really stops.
+    cleanup_backend(relaunch);
+    if (relaunch) {
         reboot_requested_ = false;
         exit_code_ = -1;
         set_state(State::rebooting);
@@ -878,7 +886,7 @@ void VmRuntime::run() {
         idle_.notify_all();
         std::thread([self = shared_from_this()] {
             std::this_thread::sleep_for(500ms);
-            std::lock_guard relaunch(self->lock_);
+            std::lock_guard lifecycle(self->lock_);
             if (self->state() != State::rebooting) return;
             if (!self->start_locked(true)) self->finish_stopped_locked(-1);
         }).detach();
@@ -1533,17 +1541,20 @@ void VmRuntime::reap_and_cleanup() {
     std::lock_guard lock(state_mutex_);
     for (auto& [name, log] : logs_) log->close();
 }
-void VmRuntime::cleanup_backend() {
+void VmRuntime::release_panel() {
+    std::unique_ptr<AndroidDisplayLease> panel;
+    { std::lock_guard lock(state_mutex_); panel = std::move(android_display_); }
+}
+void VmRuntime::cleanup_backend(bool keep_panel) {
     input_.release();
     if (context_.vibrator_release) context_.vibrator_release(id_);
     std::vector<std::string> acm;
-    std::unique_ptr<AndroidDisplayLease> panel;
     std::shared_ptr<GnssPort> gnss;
-    { std::lock_guard lock(state_mutex_); acm.swap(acm_owners_); panel = std::move(android_display_); gnss.swap(gnss_port_); }
+    { std::lock_guard lock(state_mutex_); acm.swap(acm_owners_); gnss.swap(gnss_port_); }
     if (gnss && context_.gnss) context_.gnss->remove(gnss);
     // Runs after reap_and_cleanup: crosvm has released DRM master by now, so
     // the sentinel can bring the Android display HAL back.
-    panel.reset();
+    if (!keep_panel) release_panel();
     for (const auto& owner : acm) context_.acm->release(owner);
     std::optional<std::string> stage_dir;
     {
@@ -1705,6 +1716,7 @@ bool VmRuntime::stop(std::optional<Observation> expected) {
         // A relaunch has no live process: cancel it and release its budget.
         stopped_by_user_ = true;
         exit_code_ = 0;
+        release_panel();
         release_disks();
         set_state(State::stopped);
         fire("exited");

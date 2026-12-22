@@ -6,6 +6,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <unistd.h>
 
@@ -202,6 +203,96 @@ void migration_serial_defaults_accepted() {
     vm::VmRuntime target(value["id"].asString(), value, fixture.context);
     check(fixture.callbacks == 0, "accepting the migration serial defaults emits no diagnostics");
 }
+struct Panel : vm::AndroidDisplayControl {
+    std::atomic<int> acquired{0}, released{0};
+    std::atomic<bool> held{true};
+    std::mutex mutex;
+    std::vector<int> watched;
+    struct Lease final : vm::AndroidDisplayLease {
+        Panel& panel;
+        explicit Lease(Panel& owner) : panel(owner) {}
+        void watch(int pid, const std::string&, const std::string&) override { std::lock_guard lock(panel.mutex); panel.watched.push_back(pid); }
+        bool held() const override { return panel.held; }
+        ~Lease() override { ++panel.released; }
+    };
+    std::unique_ptr<vm::AndroidDisplayLease> acquire(const std::string&, const std::string&, bool) override {
+        ++acquired;
+        return std::make_unique<Lease>(*this);
+    }
+    size_t launches() { std::lock_guard lock(mutex); return watched.size(); }
+};
+// A crosvm that asks for a reset on its first run and powers off on the next.
+struct RebootRig {
+    Fixture fixture;
+    Panel panel;
+    std::shared_ptr<vm::VmRuntime> target;
+    std::atomic<bool> rebooting{false};
+    explicit RebootRig(bool block_first_reboot = false) {
+        const auto bin = fixture.directory / "usr/bin";
+        std::filesystem::create_directories(bin);
+        const auto first = (fixture.directory / "ran-once").string();
+        { std::ofstream script(bin / "crosvm"); script << "#!/bin/sh\ncase \"$*\" in *--name*) ;; *) exit 1 ;; esac\n[ -e '" << first << "' ] && exit 0\n: > '" << first << "'\nexit 32\n"; }
+        std::filesystem::permissions(bin / "crosvm", std::filesystem::perms::owner_all);
+        fixture.context.private_console = false;
+        fixture.context.data_dir = fixture.directory.string();
+        fixture.context.android_display = &panel;
+        fixture.context.state_changed = [this, block_first_reboot](const std::string&, const std::string&, vm::State state) {
+            if (state != vm::State::rebooting) return;
+            if (block_first_reboot) panel.held = false;
+            rebooting = true;
+        };
+        Json::Value value;
+        value["id"] = random_id(true);
+        value["name"] = "reboot-contract";
+        value["backend"] = "crosvm";
+        value["hypervisor"] = "kvm";
+        value["memory_mb"] = 512;
+        value["boot"]["protocol"] = "uefi";
+        auto& screen = value["screens"]["gpu-0"];
+        screen["enabled"] = true; screen["exporter"] = "kms"; screen["width"] = 1080; screen["height"] = 2340;
+        target = std::make_shared<vm::VmRuntime>(value["id"].asString(), value, fixture.context);
+    }
+    ~RebootRig() {
+        // The worker publishes "exited" after STOPPED, under the lifecycle lock; the
+        // fixture's event log must outlive that.
+        target->shutdown(2s);
+        target->stop();
+    }
+    std::string stdio() { return target->log("stdio")->contents(); }
+    bool wait(const std::function<bool()>& ready) {
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        while (!ready()) {
+            if (std::chrono::steady_clock::now() > until) return false;
+            std::this_thread::sleep_for(5ms);
+        }
+        return true;
+    }
+    bool wait_stopped() { return wait([&] { return rebooting && target->state() == vm::State::stopped && target->pid() == -1; }); }
+};
+void reboot_keeps_the_panel() {
+    RebootRig rig;
+    check(rig.target->start(), "KMS VM starts");
+    check(rig.wait_stopped(), ("VM reboots and then powers off: " + rig.stdio()).c_str());
+    check(rig.panel.launches() == 2, "the rebooted VM launched again");
+    check(rig.panel.acquired == 1, "a guest reboot does not take the panel twice");
+    check(rig.wait([&] { return rig.panel.released == 1; }), "power off gives the panel back once");
+}
+void stop_while_rebooting_gives_the_panel_back() {
+    RebootRig rig;
+    check(rig.target->start(), "KMS VM starts");
+    check(rig.wait([&] { return rig.rebooting.load(); }) && rig.panel.released == 0, "the panel is kept while rebooting");
+    check(rig.target->stop(), "stop is admitted between the two runs");
+    check(rig.wait([&] { return rig.panel.released == 1; }), "a cancelled reboot gives the panel back");
+    std::this_thread::sleep_for(800ms);
+    check(rig.panel.launches() == 1 && rig.target->state() == vm::State::stopped, "the cancelled reboot never launches");
+}
+void rescue_while_rebooting_stops_the_vm() {
+    RebootRig rig(true);
+    check(rig.target->start(), "KMS VM starts");
+    check(rig.wait_stopped() && rig.wait([&] { return rig.panel.released == 1; }), "a rescued reboot ends the VM");
+    check(rig.panel.launches() == 1 && rig.panel.acquired == 1, "a rescued reboot neither launches nor retakes the panel");
+    check(rig.stdio().find("took the display back") != std::string::npos, "the reason is logged");
+}
 }
 int main() {
     return run({{"private_history_has_no_file", private_history_has_no_file},
@@ -209,5 +300,8 @@ int main() {
         {"isolation_is_not_a_json_option", isolation_is_not_a_json_option},
         {"private_lease_outlives_worker", private_lease_outlives_worker},
         {"unsafe_private_channels_refused", unsafe_private_channels_refused},
-        {"migration_serial_defaults_accepted", migration_serial_defaults_accepted}});
+        {"migration_serial_defaults_accepted", migration_serial_defaults_accepted},
+        {"reboot_keeps_the_panel", reboot_keeps_the_panel},
+        {"stop_while_rebooting_gives_the_panel_back", stop_while_rebooting_gives_the_panel_back},
+        {"rescue_while_rebooting_stops_the_vm", rescue_while_rebooting_stops_the_vm}});
 }
