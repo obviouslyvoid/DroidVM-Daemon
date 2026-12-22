@@ -79,13 +79,13 @@ public:
     ~UsbService();
     UsbService(const UsbService&) = delete;
     UsbService& operator=(const UsbService&) = delete;
-    // UsbPassthroughManager.start: rules, the autoprobe gate, the watch, the
+    // UsbPassthroughManager.start: rules, driver autoprobe on, the watch, the
     // authorized=0 migration and the daemon-start pass (which recovers what
     // a killed daemon left idle). Never throws.
     void start();
     // Only the first step of start(): read usb_rules.json into the engine.
     void load_rules();
-    // shutdown(): reopens the gate, stops the watch, drains the worker.
+    // shutdown(): stops the watch, drains the worker.
     void shutdown();
     // The eight handlers. [params] is the request object; the result holds
     // the response fields besides success. RequestError carries the legacy
@@ -187,7 +187,7 @@ private:
     void schedule_rescan(bool buses_moved);
     void on_inventory_changed(const Diff& diff);
     // manager
-    void set_autoprobe(bool autoprobe);
+    void ensure_autoprobe();
     bool set_authorized(const std::string& sysfs);
     std::vector<std::string> authorize_what_an_older_build_hid();
     void await_interfaces(const std::vector<std::string>& devices);

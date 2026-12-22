@@ -146,10 +146,8 @@ void UsbService::load_rules() {
 void UsbService::start() {
     try {
         load_rules();
-        bool enabled;
-        { std::lock_guard lock(lock_); enabled = engine_.rules_enabled(); started_ = true; }
-        // Written either way: the flag outlives this process.
-        set_autoprobe(!enabled);
+        { std::lock_guard lock(lock_); started_ = true; }
+        ensure_autoprobe();
         try {
             size_t present;
             { std::lock_guard lock(rescan_mutex_); snapshot_ = scan(); present = snapshot_.size(); }
@@ -177,10 +175,7 @@ void UsbService::start() {
     }
 }
 void UsbService::shutdown() {
-    bool started;
-    { std::lock_guard lock(lock_); started = started_; if (shut_down_) return; shut_down_ = true; }
-    // The gate first: the host is owed it back whatever else happens.
-    if (started) set_autoprobe(true);
+    { std::lock_guard lock(lock_); if (shut_down_) return; shut_down_ = true; }
     try { if (options_.watch) options_.watch->stop(); } catch (const std::exception& error) { log("W", std::string("Failed to stop the USB host inventory: ") + error.what()); }
     { std::lock_guard lock(watch_mutex_); watching_ = false; }
     inventory_worker_.shutdown(std::chrono::milliseconds(0));
@@ -216,13 +211,13 @@ bool UsbService::set_authorized(const std::string& sysfs) {
     log("W", "Cannot write " + path + ": " + error);
     return false;
 }
-void UsbService::set_autoprobe(bool autoprobe) {
-    // A rule save already in flight may reach this after shutdown opened the
-    // gate. Serialize the write with shutdown's flag and never close it again.
-    std::lock_guard lock(lock_);
-    if (shut_down_) autoprobe = true;
-    const auto error = writer_->write(autoprobe_path_, autoprobe ? "1" : "0");
-    if (error.empty()) log("I", std::string("USB drivers_autoprobe = ") + (autoprobe ? "1" : "0"));
+void UsbService::ensure_autoprobe() {
+    // Never 0. The flag also covers root hubs, and Samsung's xhci_exynos_probe
+    // dereferences the root hub's configuration as soon as it is registered: with
+    // the flag at 0 it is still NULL, so plugging anything in panics the phone.
+    // Older builds wrote 0 and the flag outlives the process, hence the write.
+    const auto error = writer_->write(autoprobe_path_, "1");
+    if (error.empty()) log("I", "USB drivers_autoprobe = 1");
     else log("W", "Cannot write " + autoprobe_path_ + ": " + error);
 }
 
@@ -345,7 +340,6 @@ int UsbService::set_rules(const Json::Value& json, const std::optional<std::stri
         " any=" + std::to_string(rules.layer(Layer::any).size()));
     int applied = 0;
     try {
-        set_autoprobe(!rules.enabled());
         switch (owed) {
         case SaveOwes::release: applied = release_everything_and_wait(); break;
         case SaveOwes::nothing: break;
@@ -389,7 +383,7 @@ int UsbService::attach(const UsbVm& requested, const std::string& sysfs, const s
         if (existing != attachments_.end()) throw RequestError("device already attached to VM " + existing->second.vm_name);
         epoch = stop_epoch(vm_id);
     }
-    // A device under the shut gate has no configuration; give it the host's choice.
+    // A device can still be without a configuration; give it the host's choice.
     if (!probe_.configure_for_vm(sysfs))
         throw RequestError("USB " + sysfs + " has no configuration and published no interface within " + ms(probe_.timeout()) + " ms of being probed");
     const auto mark = options_.vms ? options_.vms->stderr_mark(vm_id) : std::nullopt;
@@ -555,7 +549,7 @@ void UsbService::set_target_host(const HostDevice& device, const std::optional<A
         broadcast_host();
         return;
     }
-    // With the gate shut nothing binds by itself: the host rule's writes.
+    // A sink or a VM may have left it without drivers: the host rule's writes.
     probe_.give_to_host(sysfs);
     broadcast_host();
 }
@@ -855,7 +849,7 @@ UsbService::PassResult UsbService::run_auto_attach(const std::string& reason, bo
         }
         if (enabled) plan = engine_.plan(plugged, state_fn(), controller_fn());
     }
-    int attached = 0, probed = 0, idle = 0;
+    int attached = 0, probed = 0, idle = 0, sunk = 0;
     std::vector<std::string> unreachable;
     for (const auto& device : probe_back) {
         if (!still_free(device.sysfs, device.devnum)) continue;
@@ -874,7 +868,15 @@ UsbService::PassResult UsbService::run_auto_attach(const std::string& reason, bo
         const auto where = decision.where();
         // Asked again now: an attach spends seconds in the CLI meanwhile.
         if (!still_free(device.sysfs, device.devnum)) continue;
-        if (decision.target == Target::sink) { ++idle; continue; }
+        if (decision.target == Target::sink) {
+            // The host binds every device as it is plugged in, so idle is a write.
+            if (unbind_host_drivers(device.sysfs) > 0) {
+                ++sunk;
+                log("I", "USB " + device.sysfs + " (" + device.id + ") is taken from the host by " + where);
+            }
+            ++idle;
+            continue;
+        }
         if (decision.target == Target::host) {
             if (probe_.give_to_host(device.sysfs) == 0) continue;
             ++probed;
@@ -897,7 +899,7 @@ UsbService::PassResult UsbService::run_auto_attach(const std::string& reason, bo
             broadcast_auto("usb_auto_failed", *inst, decision, std::string(error.what()));
         }
     }
-    if (probed > 0) broadcast_host();
+    if (probed > 0 || sunk > 0) broadcast_host();
     const auto summary = "USB rules pass (" + reason + "): " + std::to_string(plan.size()) + " decision(s), " + std::to_string(attached) +
         " attached, " + std::to_string(probed) + " given to the host, " + std::to_string(idle) + " left idle" + (unreachable.empty() ? "" : ", VMM unreachable");
     log(attached > 0 || probed > 0 || !unreachable.empty() ? "I" : "D", summary);

@@ -79,7 +79,7 @@ struct Tree {
     std::string sys() const { return (root / "sys").string(); }
     std::string dev() const { return (root / "dev/bus/usb").string(); }
     fs::path dir(const std::string& sysfs) const { return devices / sysfs; }
-    // A device; [configured] false is one enumerated under the shut gate:
+    // A device; [configured] false is one the host has not configured yet:
     // no configuration and no interface directory until a device probe.
     void add(const std::string& sysfs, Spec spec, bool configured = true, std::map<std::string, std::string> drivers = {}) {
         const auto d = dir(sysfs);
@@ -786,7 +786,7 @@ void rules_passes_and_hooks() {
     auto& s = *rig.service;
     const auto rules = parse(R"({"rules":{"device":[{"id":"046d:c31c:KB01","vm":")" + vm_a + R"("},{"id":"0781:5567","target":"sink"}]}})");
     const auto applied = s.usb_rules_set(rules);
-    check(applied["applied"] == 1 && rig.kernel->count("drivers_autoprobe", "0") == 1, "pass attached one, gate shut");
+    check(applied["applied"] == 1 && rig.kernel->count("drivers_autoprobe", "0") == 0, "pass attached one, autoprobe left on");
     check(fs::exists(rig.tree.files / RulesFile::name), "rules persisted");
     auto row = rig.host_row("1-1.1");
     check(row["attached_vm"] == vm_a && row["auto_rule"]["layer"] == "device" && row["auto_rule"]["index"] == 0 && row["auto_rule"]["controller"].isNull(), "auto attachment");
@@ -808,10 +808,10 @@ void rules_passes_and_hooks() {
     s.on_vm_state(vm_a, VmState::running);
     rig.settle();
     check(rig.host_row("1-1.1")["attached_vm"] == vm_a, "re-attached when running");
-    // Switch off: everything taken goes back, the gate opens.
+    // Switch off: everything taken goes back.
     rig.kernel->clear();
     const auto off = s.usb_rules_set(parse(R"({"rules":{"enabled":false,"device":[{"id":"0781:5567","target":"sink"}]}})"));
-    check(off["applied"] == 2 && rig.kernel->count("drivers_autoprobe", "1") == 1, "release everything");
+    check(off["applied"] == 2 && rig.kernel->count("drivers_autoprobe", "0") == 0, "release everything");
     check(rig.host_row("1-1.1")["state"] == "hostuse" && rig.host_row("1-1.2")["state"] == "hostuse", "all back to the host");
     check(s.usb_rules_test({})["enabled"] == false && s.usb_rules_test({})["devices"][0]["result"].isNull(), "switch off reads null");
     rig.settle();
@@ -826,8 +826,8 @@ void uevent_plug_and_unplug() {
     auto& s = *rig.service;
     s.start();
     rig.settle();
-    check(rig.kernel->count("drivers_autoprobe", "0") == 1, "start shuts the gate from the file");
-    // A keyboard enumerated under the gate: unconfigured; the uevent asks for
+    check(rig.kernel->count("drivers_autoprobe", "1") == 1 && rig.kernel->count("drivers_autoprobe", "0") == 0, "rules on: autoprobe stays on");
+    // A keyboard that came up unconfigured; the uevent asks for
     // a rescan and the fifth zone gives it to the host, device then interfaces.
     rig.tree.add("1-1", keyboard(5), false);
     rig.tree.specs["1-1"].interfaces = {{"1-1:1.0", "03"}};
@@ -851,7 +851,31 @@ void uevent_plug_and_unplug() {
     rig.settle();
     check(rig.host_row("1-1")["state"] == "hostuse", "driver change pass");
     s.shutdown();
-    check(rig.kernel->count("drivers_autoprobe", "1") == 1 && rig.watch->stopped, "shutdown opens the gate");
+    check(rig.kernel->count("drivers_autoprobe", "0") == 0 && rig.watch->stopped, "autoprobe never turned off");
+}
+// The host binds a device before the rules see it: a VM rule takes it over, a
+// sink rule unbinds it once, and one no rule names stays with the host.
+void rules_take_bound_devices() {
+    Rig rig;
+    rig.make();
+    rig.vms.add(vm_a, "alpha", VmState::running, {"xhci-0"});
+    write_file(rig.tree.files / RulesFile::name, R"({"version":1,"enabled":true,"device":[{"id":"0781:5567","target":"sink"},{"id":"046d:c31c:KB01","target":"vm","vm":")" + vm_a + R"("}]})");
+    auto& s = *rig.service;
+    s.start();
+    rig.settle();
+    rig.tree.add("1-1.1", keyboard(), true, {{"1-1.1:1.0", "usbhid"}, {"1-1.1:1.1", "usbhid"}});
+    rig.tree.add("1-1.2", stick(), true, {{"1-1.2:1.0", "usb-storage"}});
+    rig.tree.add("1-1.3", {"abcd", "0003", "00", "", 1, 9, {{"1-1.3:1.0", "03"}}}, true, {{"1-1.3:1.0", "usbhid"}});
+    rig.watch->notify({});
+    rig.settle();
+    check(rig.host_row("1-1.1")["attached_vm"] == vm_a && rig.host_row("1-1.1")["state"] == "vmuse", "VM rule takes a bound device");
+    check(rig.host_row("1-1.2")["state"] == "idle" && rig.kernel->count("drivers/usb-storage/unbind", "1-1.2:1.0") == 1, "sink rule unbinds");
+    check(rig.host_row("1-1.3")["state"] == "hostuse" && rig.kernel->count("drivers/usbhid/unbind", "1-1.3:1.0") == 0, "unnamed device stays with the host");
+    // The unbind's own uevent runs another pass, which has nothing left to do.
+    rig.watch->notify({false, Uevent::parse(uevent({"ACTION=unbind", "DEVPATH=/d/1-1.2:1.0", "SUBSYSTEM=usb"}))});
+    rig.settle();
+    check(rig.host_row("1-1.2")["state"] == "idle" && rig.kernel->count("drivers/usb-storage/unbind", "1-1.2:1.0") == 1, "sink settles");
+    s.shutdown();
 }
 void leftovers_recovery() {
     Rig rig;
@@ -885,8 +909,9 @@ void leftovers_recovery() {
 }
 void start_recovery() {
     Rig rig;
-    // A killed daemon left the gate shut with the switch off, an idle device,
+    // An older build left autoprobe off, an idle device,
     // a driverless root hub and an older build's authorized=0.
+    write_file(rig.tree.root / "sys/bus/usb/drivers_autoprobe", "0\n");
     rig.tree.add("usb2", {"1d6b", "0003", "09", "", 2, 1, {{"2-0:1.0", "09"}}}, false);
     rig.tree.add("1-1.1", keyboard(), true, {});
     rig.tree.add("1-1.5", {"abcd", "0005", "00", "", 1, 8, {{"1-1.5:1.0", "03"}}}, true);
@@ -895,7 +920,7 @@ void start_recovery() {
     rig.make();
     rig.service->start();
     rig.settle();
-    check(rig.kernel->count("drivers_autoprobe", "1") == 1, "switch off: gate opened at start");
+    check(rig.kernel->count("drivers_autoprobe", "1") == 1, "autoprobe turned back on at start");
     check(rig.kernel->count("1-1.5/authorized", "1") == 1 || rig.kernel->count("devices/1-1.5/authorized", "1") == 1, "authorized migration");
     check(rig.kernel->count("drivers_probe", "usb2") == 1 && rig.kernel->count("drivers_probe", "2-0:1.0") == 1, "root hub given its driver");
     check(rig.host_row("1-1.1")["state"] == "hostuse", "idle device recovered at start");
@@ -925,6 +950,7 @@ int main(int argc, char** argv) {
                       {"rules_persistence_state", rules_persistence_state},
                       {"rules_passes_and_hooks", rules_passes_and_hooks},
                       {"uevent_plug_and_unplug", uevent_plug_and_unplug},
+                      {"rules_take_bound_devices", rules_take_bound_devices},
                       {"leftovers_recovery", leftovers_recovery},
                       {"start_recovery", start_recovery}});
 }
