@@ -30,7 +30,7 @@ inline const Names disk_buses{"VIRTIO", "SCSI", "PMEM", "PFLASH", "CDROM"};
 inline const Names dir_caches{"NEVER", "AUTO", "ALWAYS"};
 // PeripheralType; an unknown name reads as VIRTIO_SOUND, so every type the app
 // writes must be listed here (and in store/vm_config.cpp, usb/service.cpp).
-inline const Names peripheral_types{"VIRTIO_SOUND", "INTEL_HDA", "VIRTIO_CAMERA", "XHCI_USB", "VIRTIO_GYROSCOPE", "VIRTIO_GNSS", "VIRTIO_VIBRATOR", "USB_CAMERA", "GOLDFISH_BATTERY"};
+inline const Names peripheral_types{"VIRTIO_SOUND", "INTEL_HDA", "VIRTIO_CAMERA", "XHCI_USB", "VIRTIO_GYROSCOPE", "VIRTIO_GNSS", "VIRTIO_VIBRATOR", "USB_CAMERA", "GOLDFISH_BATTERY", "SCREEN_ROTATION"};
 inline constexpr const char* gpu0 = "gpu-0";
 inline constexpr const char* simplefb = "simplefb";
 

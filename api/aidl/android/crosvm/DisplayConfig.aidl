@@ -22,4 +22,5 @@ parcelable DisplayConfig {
     int height;
     int dpi;
     int refreshRate;
+    int rotation;
 }

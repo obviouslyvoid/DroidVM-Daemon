@@ -668,6 +668,18 @@ struct Builder {
             args.push_back(arg);
         }
     }
+    bool has_screen_rotation_peripheral() const {
+        const auto& list = member(item, "peripherals");
+        return list.isArray() && std::any_of(list.begin(), list.end(), [](const auto& peripheral) {
+            return java_enum(peripheral, "type", "VIRTIO_SOUND", peripheral_types) == "SCREEN_ROTATION";
+        });
+    }
+
+    bool gpu_boot_bar(bool gunyah) const {
+        return gunyah && screen_enabled(item, gpu0) &&
+            boolean(item, "gpu_boot_bar", has_screen_rotation_peripheral());
+    }
+
     void gpu(bool gunyah) {
         const bool gpu_screen = screen_enabled(item, gpu0), fb_screen = screen_enabled(item, simplefb);
         const auto api = java_enum(item, "gpu_api", "NONE", gpu_apis);
@@ -717,14 +729,19 @@ struct Builder {
                 if (api == "EGL") arg += ",egl=true";
                 else if (api == "OPENGLES" || api == "ANGLE") arg += ",gles=true";
             }
+            if (item.isMember("gpu_vram_mb") && !item["gpu_vram_mb"].isNull()) {
+                const auto mb = integer(item, "gpu_vram_mb", 0);
+                if (mb < 1 || mb > 1048576) throw std::invalid_argument("invalid gpu_vram_mb");
+                arg += ",vram-mb=" + decimal(mb);
+            }
             args.push_back("--gpu");
             args.push_back(arg);
         }
-        if (fb_screen) {
-            const auto& fb = *find_screen(item, simplefb)->item;
+        if (fb_screen || gpu_boot_bar(gunyah)) {
+            const auto& fb = *find_screen(item, fb_screen ? simplefb : gpu0)->item;
             args.push_back("--simplefb");
             args.push_back("width=" + decimal(integer(fb, "width", 1280)) + ",height=" + decimal(integer(fb, "height", 720)) +
-                ",poll-hz=" + decimal(integer(fb, "poll_hz", 30)));
+                ",poll-hz=" + decimal(integer(fb, "poll_hz", 30)) + (gpu_boot_bar(gunyah) ? ",gpu-boot-bar=true" : ""));
         }
     }
     std::string vnc_arg(const Screen& screen) const {
@@ -1354,7 +1371,7 @@ struct Builder {
         bool xhci = false;
         if (member(item, "peripherals").isArray())
             for (const auto& peripheral : item["peripherals"]) xhci = xhci || java_enum(peripheral, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB";
-        if (!xhci && !uvc_camera()) args.push_back("--no-usb");
+        if (!xhci && !uvc_camera() && !has_screen_rotation_peripheral()) args.push_back("--no-usb");
         // Android builds of crosvm have no seccomp policies, so its sandbox cannot start.
         // Older configs may still store a "sandbox" key; it is ignored.
         args.push_back("--disable-sandbox");
@@ -1412,6 +1429,7 @@ struct Builder {
     void environment(CrosvmLaunch& launch) const {
         auto& env = launch.env;
         process_environment(item, host, env);
+        if (has_screen_rotation_peripheral()) env.emplace_back("DROIDVM_HID_SENSOR", "1");
         const auto turnip = path_join(data_dir, "usr", "lib", "libvulkan_freedreno.so");
         const auto radv_xclipse = path_join(data_dir, "usr", "lib", "vulkan.radeon.so");
         const auto custom_vk = trim(string(item, "gpu_custom_vulkan_path", ""));
