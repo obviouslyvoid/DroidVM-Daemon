@@ -163,6 +163,11 @@ std::optional<std::string> resolve_hypervisor(const Json::Value& item, const Hos
     if (host.has_gzvm) return "GENIEZONE";
     return std::nullopt;
 }
+void drop_unsupported_protection(const std::string& hypervisor, std::string& protection, std::vector<std::string>& warnings) {
+    if (hypervisor != "KVM" || (protection != "PROTECTED_PROTECTED" && protection != "PROTECTED_WITHOUT_FIRMWARE")) return;
+    warnings.push_back("protected VMs are not supported on KVM: starting this VM unprotected");
+    protection = "PROTECTED_NORMAL";
+}
 std::optional<std::string> strace_args(const Json::Value& item, const HostFacts& host, std::vector<std::string>& args) {
     if (!boolean(item, "strace", false)) return std::nullopt;
     const auto root = data_dir(host);

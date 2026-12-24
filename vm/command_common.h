@@ -19,6 +19,10 @@ using config::member;
 using config::string;
 using Names = std::vector<const char*>;
 inline const Names hypervisors{"AUTO", "SOFT", "KVM", "GUNYAH", "GENIEZONE"};
+// KVM hosts run unprotected VMs only: pvmfw rejects the unsigned UEFI firmware, and
+// without it the guest's virtio devices have no memory the host can reach. A stored
+// protected mode is replaced, with a warning, so the VM still starts.
+void drop_unsupported_protection(const std::string& hypervisor, std::string& protection, std::vector<std::string>& warnings);
 inline const Names protections{"PROTECTED_NORMAL", "PROTECTED_PROTECTED", "PROTECTED_WITHOUT_FIRMWARE", "PSEUDO_UNPROTECTED"};
 inline const Names gpu_backends{"NONE", "GPU_2D", "GPU_GFXSTREAM", "GPU_VIRGLRENDERER"};
 inline const Names exporters{"NATIVE", "VNC", "KMS", "WEBRTC", "NONE"};

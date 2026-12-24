@@ -1343,6 +1343,7 @@ struct Builder {
         hypervisor_args(*hypervisor, def_protected, launch);
         auto protection = java_enum(item, "protected_vm", def_protected.c_str(), protections);
         if (protection == "PSEUDO_UNPROTECTED" && *hypervisor != "GUNYAH") protection = "PROTECTED_NORMAL";
+        drop_unsupported_protection(*hypervisor, protection, launch.warnings);
         if (protection == "PROTECTED_PROTECTED") args.push_back("--protected-vm");
         else if (protection == "PROTECTED_WITHOUT_FIRMWARE") args.push_back("--protected-vm-without-firmware");
         else if (protection == "PSEUDO_UNPROTECTED") args.push_back("--protected-vm-pseudo-unprotected");
@@ -1354,7 +1355,9 @@ struct Builder {
         if (member(item, "peripherals").isArray())
             for (const auto& peripheral : item["peripherals"]) xhci = xhci || java_enum(peripheral, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB";
         if (!xhci && !uvc_camera()) args.push_back("--no-usb");
-        if (!boolean(item, "sandbox", false)) args.push_back("--disable-sandbox");
+        // Android builds of crosvm have no seccomp policies, so its sandbox cannot start.
+        // Older configs may still store a "sandbox" key; it is ignored.
+        args.push_back("--disable-sandbox");
         if (boolean(item, "hugepages", true)) args.push_back("--hugepages");
         const auto& lend = member(item, "prepare_lend_mthp");
         const auto mthp = lend.isBool() ? (lend.asBool() ? "CHUNKED" : "DISABLED") : java_enum(item, "prepare_lend_mthp", "CHUNKED", lend_modes);

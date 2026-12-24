@@ -2162,6 +2162,25 @@ void daemon_bugfix_contracts() {
         check(arg_after(launch.argv, "--swiotlb") == "256", "protected GenieZone keeps --swiotlb 256");
     }
 
+    // KVM runs unprotected VMs only, and a stored sandbox switch never enables the sandbox.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "kvm-protection";
+        cfg["hypervisor"] = "KVM";
+        cfg["sandbox"] = true;
+        vm::HostFacts host; host.has_kvm = true;
+        auto launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(has_flag(launch.argv, "--disable-sandbox"), "stored sandbox switch is ignored");
+        check(!has_flag(launch.argv, "--protected-vm") && !has_flag(launch.argv, "--protected-vm-without-firmware"),
+            "KVM VM without a stored protection mode is unprotected");
+        for (const auto* mode : {"PROTECTED_PROTECTED", "PROTECTED_WITHOUT_FIRMWARE"}) {
+            cfg["protected_vm"] = mode;
+            launch = vm::crosvm_command(cfg, {}, {}, host);
+            check(!has_flag(launch.argv, "--protected-vm") && !has_flag(launch.argv, "--protected-vm-without-firmware") &&
+                !launch.warnings.empty(), "KVM starts a stored protected VM unprotected, with a warning");
+        }
+    }
+
     // DRM2KGSL default drm-host-mb=64 when omitted, still respects explicit 0.
     {
         Json::Value cfg;

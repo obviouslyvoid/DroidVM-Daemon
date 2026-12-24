@@ -317,6 +317,7 @@ struct Builder {
         auto machine = string(item, "machine_type", "virt");
         auto protection = java_enum(item, "protected_vm", def_protected.c_str(), protections);
         if (soft) protection = "PROTECTED_NORMAL";
+        drop_unsupported_protection(*hypervisor, protection, launch.warnings);
         const bool confidential = protection == "PROTECTED_PROTECTED" || protection == "PROTECTED_WITHOUT_FIRMWARE";
         if (confidential) machine += ",confidential-guest-support=prot0";
         if (vhost_user) machine += ",memory-backend=mem0";
