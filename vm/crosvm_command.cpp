@@ -631,6 +631,7 @@ struct Builder {
             const auto attached = run.nic_transports.find(tap);
             if (attached != run.nic_transports.end() && !attached->second.transport.empty()) {
                 if (attached->second.transport == "vhost-user") {
+                    if (net == wifi_card(item)) launch.warnings.push_back("a gVisor network cannot carry a Wi-Fi card; " + tap + " is a wired card for this run");
                     if (!string(*net, "mac_address", "").empty())
                         launch.warnings.push_back("crosvm vhost-user-net ignores host-side mac option for " + tap);
                     args.push_back("--vhost-user-net");
@@ -642,6 +643,14 @@ struct Builder {
             auto arg = "tap-name=" + tap;
             const auto mac = string(*net, "mac_address", "");
             if (!mac.empty()) arg += ",mac=" + mac;
+            if (net == wifi_card(item)) {
+                if (run.wifi_socket_path) {
+                    args.push_back("--usb-wifi");
+                    args.push_back("control=" + *run.wifi_socket_path + "," + arg);
+                    continue;
+                }
+                launch.warnings.push_back("the Wi-Fi card is not available; " + tap + " is a wired card for this run");
+            }
             args.push_back("--net");
             args.push_back(arg);
         }
@@ -1371,7 +1380,7 @@ struct Builder {
         bool xhci = false;
         if (member(item, "peripherals").isArray())
             for (const auto& peripheral : item["peripherals"]) xhci = xhci || java_enum(peripheral, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB";
-        if (!xhci && !uvc_camera() && !has_screen_rotation_peripheral()) args.push_back("--no-usb");
+        if (!xhci && !uvc_camera() && !has_screen_rotation_peripheral() && !run.wifi_socket_path) args.push_back("--no-usb");
         // Android builds of crosvm have no seccomp policies, so its sandbox cannot start.
         // Older configs may still store a "sandbox" key; it is ignored.
         args.push_back("--disable-sandbox");
@@ -1514,6 +1523,12 @@ bool crosvm_retained_chain_supported(const Json::Value& caps) {
     for (const auto* name : {"proc_fd", "raw", "qcow2", "block", "scsi"})
         if (!caps[name].isBool() || !caps[name].asBool()) return false;
     return true;
+}
+const Json::Value* wifi_card(const Json::Value& config) {
+    if (!present(config, "networks")) return nullptr;
+    for (const auto* nic : items(config["networks"]))
+        if (!string(*nic, "tap_name", "").empty() && java_enum(*nic, "card", "WIRED", {"WIRED", "WIFI"}) == "WIFI") return nic;
+    return nullptr;
 }
 CrosvmLaunch crosvm_command(const Json::Value& config, const CrosvmRun& run, const BootPlan& boot, const HostFacts& host) {
     if (!config.isObject()) throw std::invalid_argument("VM config must be an object");

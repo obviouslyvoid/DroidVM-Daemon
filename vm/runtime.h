@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-namespace droidvm { class LegacyEvents; }
+namespace droidvm { class LegacyEvents; class WifiRadio; }
 namespace droidvm::vm {
 // Probe without inheriting disk descriptors; throws on unsupported or cancelled.
 void require_crosvm_disk_capabilities(const std::string& executable, const std::string& library_dir,
@@ -74,6 +74,7 @@ struct RuntimeContext {
     std::string data_dir; // HostFacts.data_dir; empty = compile-time /data/data/<package>
     std::string cache_dir, run_dir; // console logs and boot cache; control sockets
     std::string lbx;
+    std::string apk; // the Wi-Fi card's helper runs from it; empty: no Wi-Fi cards
     std::function<bool()> shutting_down = [] { return false; };
     std::function<bool()> optimize_sdcard = [] { return true; };
     std::function<bool()> hugepage_auto_reserve = [] { return true; }; // app setting; off leaves the reserve alone
@@ -225,6 +226,7 @@ private:
     std::vector<std::string> acm_owners_; // ResolvedSerial.acmDevPath holders
     std::unique_ptr<AndroidDisplayLease> android_display_; // state_mutex_; held while crosvm owns the panel, retained across reboot
     InputBridge input_;
+    std::unique_ptr<WifiRadio> wifi_radio_; // state_mutex_; the Wi-Fi card's radio while crosvm runs
     std::shared_ptr<GnssPort> gnss_port_; // state_mutex_; registered with context_.gnss while crosvm runs
     network::SwitchRuntime::Allocation identity_;
     std::atomic<bool> stopped_by_user_{false}, reboot_requested_{false}, reading_{true};

@@ -72,6 +72,7 @@ struct HostFacts {
     // The installed crosvm lists --uvc-camera in `run --help`. Builds without
     // it reject the whole command line, so camera rows are skipped instead.
     bool crosvm_uvc_camera = false;
+    bool crosvm_usb_wifi = false; // --usb-wifi
     // The installed crosvm's trackpad device takes contacts=N (a multi-finger
     // trackpad) and touch-size=BOOL. Without contacts the console's trackpad
     // mode has no device to drive, so none is emitted.
@@ -161,6 +162,8 @@ struct CrosvmRun {
     std::optional<int> gnss_input_fd;
     // Userspace gvswitch attachments keyed by tap_name (empty/absent = kernel TAP).
     std::map<std::string, NicTransport> nic_transports;
+    // Where the daemon serves the VM's Wi-Fi card (wifi_card()); absent = no card.
+    std::optional<std::string> wifi_socket_path;
 };
 // A --webrtc-server listener: crosvm serves its viewer page at http://host:port/?token=.
 struct WebrtcEndpoint {
@@ -210,6 +213,8 @@ bool crosvm_kms_screen(const Json::Value& config);
 inline constexpr const char* kms_card_default = "/dev/dri/card0";
 // Expects droidvm::config::migrate_vm output. Throws std::runtime_error or
 // std::invalid_argument where the Java start would fail.
+// The NIC the guest gets as a Wi-Fi card, or null. crosvm emulates one per VM.
+const Json::Value* wifi_card(const Json::Value& config);
 CrosvmLaunch crosvm_command(const Json::Value& config, const CrosvmRun& run, const BootPlan& boot, const HostFacts& host);
 bool crosvm_retained_chain_supported(const Json::Value& capabilities);
 // A disk row's "options" as a launch takes them: the comma-separated

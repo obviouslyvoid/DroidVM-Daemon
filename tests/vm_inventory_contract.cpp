@@ -2181,6 +2181,25 @@ void daemon_bugfix_contracts() {
         }
     }
 
+    // The Wi-Fi card takes the place of its NIC, and falls back to a wired card.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "wifi-card"; cfg["hypervisor"] = "KVM";
+        cfg["networks"][0]["tap_name"] = "tap0"; cfg["networks"][0]["mac_address"] = "02:00:00:00:00:01";
+        cfg["networks"][0]["card"] = "wifi";
+        vm::HostFacts host; host.has_kvm = true;
+        vm::CrosvmRun run; run.wifi_socket_path = "/run/wifi.sock";
+        auto launch = vm::crosvm_command(cfg, run, {}, host);
+        check(arg_after(launch.argv, "--usb-wifi") == "control=/run/wifi.sock,tap-name=tap0,mac=02:00:00:00:00:01" &&
+            !has_flag(launch.argv, "--net") && !has_flag(launch.argv, "--no-usb"), "a Wi-Fi card replaces the wired one");
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(!has_flag(launch.argv, "--usb-wifi") && arg_after(launch.argv, "--net") == "tap-name=tap0,mac=02:00:00:00:00:01" &&
+            !launch.warnings.empty(), "without a radio the card is wired, with a warning");
+        cfg["networks"][0].removeMember("card");
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(has_flag(launch.argv, "--net") && has_flag(launch.argv, "--no-usb"), "existing NICs stay wired");
+    }
+
     // DRM2KGSL default drm-host-mb=64 when omitted, still respects explicit 0.
     {
         Json::Value cfg;

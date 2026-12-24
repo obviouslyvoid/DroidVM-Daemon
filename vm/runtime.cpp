@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Port of daemon/vm/VMInstance's lifecycle and the crosvm/QEMU backend
 // instances' start, cleanup and runControlCommand.
+#include "services/wifi_radio.h"
 #include "runtime.h"
 #include "vm/avf_command.h"
 #include "vm/boot_plan.h"
@@ -665,6 +666,8 @@ bool VmRuntime::setup_taps() {
                 config_["networks"][i]["tap_name"] = tap;
             }
             auto attach_nic_cfg = nic;
+            // Guests give a Wi-Fi card another address on every network, which the filter would block.
+            if (config::java_enum(nic, "card", "WIRED", {"WIRED", "WIFI"}) == "WIFI") attach_nic_cfg["mac_security"] = false;
             attach_nic_cfg["_vmm"] = config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
             context_.attach_nic(network, attach_nic_cfg, tap);
             if (context_.nic_transport) {
@@ -1038,6 +1041,7 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
                 [this] { return stopped_by_user_ || context_.shutting_down(); });
         };
         host.crosvm_uvc_camera = supported("--uvc-camera");
+        host.crosvm_usb_wifi = supported("--usb-wifi");
         host.crosvm_trackpad_contacts = supported("contacts");
         host.crosvm_trackpad_touch_size = supported("touch-size");
         host.crosvm_trackpad_haptics = supported("haptics");
@@ -1093,6 +1097,18 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
             run.kms_key_devices = host_key_devices();
         }
     }
+    // The card connects as soon as crosvm starts. Without a radio the NIC is a
+    // wired card, so the VM still has a network.
+    std::unique_ptr<WifiRadio> radio;
+    if (const auto* nic = wifi_card(config); nic && host.crosvm_usb_wifi && !context_.apk.empty() &&
+        !run.nic_transports.contains(config::string(*nic, "tap_name"))) {
+        try {
+            const auto path = context_.run_dir + "/wifi-" + id_.substr(0, 8) + ".sock";
+            radio = std::make_unique<WifiRadio>(path, wifi_radio_hooks(context_.apk,
+                [info = context_.info, id = id_](const std::string& text) { if (info) info("VM " + id + ": Wi-Fi card: " + text); }));
+            run.wifi_socket_path = path;
+        } catch (const std::exception& error) { context_.warn("VM " + id_ + ": Wi-Fi card: " + error.what()); }
+    }
     const auto command = crosvm_command(config, run, plan, host);
     for (const auto& warning : command.warnings) context_.warn("VM " + id_ + ": " + warning);
     if (command.input_bridge) {
@@ -1118,6 +1134,7 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
     }
     if (!command.gnss) gnss.reset();
     if (!spawn(command.argv, command.env, command.strace_dir, "crosvm", failure, command.preserve_fds)) return false;
+    if (radio) { std::lock_guard lock(state_mutex_); wifi_radio_ = std::move(radio); }
     if (gnss) {
         // crosvm holds its own copy of the read end now.
         gnss->close_read_fd();
@@ -1550,7 +1567,9 @@ void VmRuntime::cleanup_backend(bool keep_panel) {
     if (context_.vibrator_release) context_.vibrator_release(id_);
     std::vector<std::string> acm;
     std::shared_ptr<GnssPort> gnss;
-    { std::lock_guard lock(state_mutex_); acm.swap(acm_owners_); gnss.swap(gnss_port_); }
+    std::unique_ptr<WifiRadio> radio;
+    { std::lock_guard lock(state_mutex_); acm.swap(acm_owners_); gnss.swap(gnss_port_); radio.swap(wifi_radio_); }
+    radio.reset(); // hands the radio back, before the panel and Android return
     if (gnss && context_.gnss) context_.gnss->remove(gnss);
     // Runs after reap_and_cleanup: crosvm has released DRM master by now, so
     // the sentinel can bring the Android display HAL back.

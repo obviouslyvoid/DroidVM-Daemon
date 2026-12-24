@@ -9,6 +9,7 @@
 #include "services/system_blit_probe.h"
 #include "services/hugepage.h"
 #include "services/android_display.h"
+#include "services/android_wifi.h"
 #include "services/host_preferences_store.h"
 #include "services/usb_acm_store.h"
 #include "services/hugepage_processes.h"
@@ -96,6 +97,9 @@
 #include "transport/dispatcher.h"
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <signal.h>
 #include <iostream>
 #include <stdexcept>
@@ -417,6 +421,14 @@ int main(int argc, char** argv) {
         }
         try {
             const bool is_root = geteuid() == 0;
+#ifdef __ANDROID__
+            // With the framework stopped, a VM of an earlier daemon may still use its session.
+            char zygote[PROP_VALUE_MAX]{};
+            __system_property_get("init.svc.zygote", zygote);
+            if (is_root && std::string_view(zygote) == "running")
+                if (const int stale = droidvm::android_wifi_remove_stale(); stale && log)
+                    log->write("INFO", "removed " + std::to_string(stale) + " leftover Wi-Fi session(s)");
+#endif
             droidvm::network::SwitchRuntime switch_runtime(instance->directory_fd(), layout ? layout->owner() : getuid());
             const auto recovery_failures = switch_runtime.recover_all();
             if (!recovery_failures.empty())
@@ -571,6 +583,7 @@ int main(int argc, char** argv) {
                 context.cache_dir = (data / "cache").string();
                 context.run_dir = (data / "run").string();
                 context.lbx = (data / "bin/lbx").string();
+                context.apk = apk;
                 context.configuration_gate = configuration_gate;
                 tool_data_dir = context.data_dir;
                 // The Android panel is global host state as well; one owner per device.

@@ -3,14 +3,22 @@
 // in-process sentinel. Proves ordering and receipts, not the real HAL.
 #include "services/android_display.h"
 #include "web/android_display.h"
+#include "services/android_wifi.h"
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <set>
 #include <thread>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 using namespace droidvm;
 using namespace std::chrono_literals;
@@ -110,11 +118,15 @@ struct FakeWifi final : AndroidWifiSession {
 };
 struct FakeWifiLink final : AndroidWifiLink {
     Time clock = Time{} + 1000s;
-    bool supplicant = true, in_range = true, connected = true, address = true, dhcp = true, throws = false;
+    bool supplicant = true, in_range = true, connected = true, address = true, dhcp = true, throws = false, guest = false;
+    int served = 0, restored = 0;
     int supplicant_launches = 0, dhcp_launches = 0, disconnects = 0;
     std::optional<std::string> event;
     Time now() override { return clock; }
     bool supplicant_alive() override { return supplicant; }
+    bool guest_network() override { return guest; }
+    void serve_guest() override { ++served; address = false; }
+    void restore_address() override { ++restored; address = true; }
     void launch_supplicant() override { ++supplicant_launches; supplicant = true; }
     bool select_network() override { connected = true; return true; }
     void disconnect() override { ++disconnects; connected = false; }
@@ -125,6 +137,32 @@ struct FakeWifiLink final : AndroidWifiLink {
     void stop_dhcp() override { dhcp = false; }
     std::optional<std::string> lease_event() override { return std::exchange(event, std::nullopt); }
 };
+#ifndef _WIN32
+void check_wifi_leftovers() {
+    namespace fs = std::filesystem;
+    std::string root = (fs::temp_directory_path() / "droidvm-leftovers-XXXXXX").string();
+    check(mkdtemp(root.data()) != nullptr, "a directory for leftover sessions");
+    const auto session = [&](const std::string& name) {
+        const auto path = fs::path(root) / name;
+        fs::create_directories(path / "control");
+        for (const char* file : {"supplicant.conf", "dhcp.sh", "lease", "control/wlan0"}) std::ofstream(path / file) << "x";
+        return path;
+    };
+    const auto stale = session("droidvm-wifi-aaaaaa"), running = session("droidvm-wifi-bbbbbb"), other = session("droidvm-wifi-card-check"),
+        foreign = session("droidvm-wifi-cccccc"), target = session("target");
+    std::ofstream(foreign / "notes") << "x";
+    fs::create_directory_symlink(target, fs::path(root) / "droidvm-wifi-dddddd");
+    const int lock = open(running.c_str(), O_RDONLY | O_DIRECTORY);
+    check(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0, "a running session locks its directory");
+    check(android_wifi_remove_stale(root) == 1 && !fs::exists(stale), "a leftover session is removed");
+    check(fs::exists(running / "supplicant.conf") && fs::exists(running / "control/wlan0"), "a running session is kept");
+    check(fs::exists(other / "supplicant.conf") && fs::exists(target / "supplicant.conf"), "other directories and links are kept");
+    check(fs::exists(foreign / "notes") && !fs::exists(foreign / "supplicant.conf"), "unknown files stay, the password does not");
+    close(lock);
+    check(android_wifi_remove_stale(root) == 1 && !fs::exists(running), "a session that died is removed");
+    fs::remove_all(root);
+}
+#endif
 void check_wifi_keeper() {
     Json::Value plan; plan["dynamic"] = true; plan["ip"] = "192.0.2.2"; plan["mask"] = "255.255.255.0";
     plan["gateway"] = "192.0.2.1"; plan["dns"] = "192.0.2.1";
@@ -173,6 +211,20 @@ void check_wifi_keeper() {
         link.throws = true; check(keeper.check() == "helper timed out", "a failing helper is reported, not fatal");
         link.throws = false; check(keeper.check().empty(), "a helper failure is transient");
         link.address = false; check(!keeper.check().empty(), "a missing address is reported");
+    }
+    {
+        FakeWifiLink link; AndroidWifiKeeper keeper(link, plan); keeper.connected(60);
+        link.guest = true; link.connected = false;
+        check(!pass(link, keeper, 600s).empty() && !link.connected && link.disconnects == 0 && !link.dhcp, "a guest's network is left alone");
+        check(link.served > 1 && link.restored == 0, "the phone follows the guest");
+        link.guest = false; pass(link, keeper, 2s); link.event = same;
+        check(link.connected && link.dhcp && pass(link, keeper, 2s).empty(), "the phone's network returns after the guest's");
+        check(link.restored == 1, "the original address is restored once");
+        const auto lease = android_wifi_guest_lease("bound\n10.1.2.3\n255.255.252.0\n10.1.0.1 10.1.0.2\n10.1.0.1\n600\n");
+        check(lease && lease->ip == "10.1.2.3" && lease->prefix == 22 && lease->gateway == "10.1.0.1", "a guest network's lease");
+        for (const char* bad : {"deconfig\n\n\n\n\n\n", "bound\n10.1.2\n255.0.0.0\n10.0.0.1\n\n60\n", "bound\n10.1.2.3\n255.0.255.0\n10.0.0.1\n\n60\n",
+                                "bound\n10.1.2.3\n255.0.0.0\n-x\n\n60\n", "bound\n127.0.0.1\n255.0.0.0\n10.0.0.1\n\n60\n", "bound\n10.1.2.3\n255.0.0.0\n\n\n60\n"})
+            check(!android_wifi_guest_lease(bad), "an unusable lease is ignored");
     }
     {
         plan["dynamic"] = false;
@@ -474,6 +526,9 @@ int main() {
             plan["ip"] = "192.0.2.2"; plan["dns"] = "192.0.2.9";
             check(!android_wifi_lease_matches(plan, "renew\n" + fields, lease), "changed DNS rejected");
             check_wifi_keeper();
+#ifndef _WIN32
+            check_wifi_leftovers();
+#endif
         }
         for (const std::string mode : {"success", "prepare-failure", "start-failure", "display"}) {
             Fixture f; f.phone.wifi_enabled = true;

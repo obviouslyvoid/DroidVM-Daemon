@@ -8,19 +8,23 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include "common/fd.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #ifdef __ANDROID__
 #include "runtime/child.h"
 #include <arpa/inet.h>
 #include <cerrno>
-#include <dirent.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
 #include <thread>
-#include <unistd.h>
 #endif
 
 namespace droidvm {
@@ -86,6 +90,67 @@ bool android_wifi_lease_matches(const Json::Value& plan, const std::string& even
     } catch (...) { return false; }
 }
 
+#ifndef _WIN32
+namespace {
+// Only what a session creates; anything else keeps the directory.
+bool remove_session(const std::string& directory) {
+    const auto control = directory + "/control";
+    if (DIR* dir = opendir(control.c_str())) {
+        while (const auto* entry = readdir(dir)) unlinkat(dirfd(dir), entry->d_name, 0); // sockets
+        closedir(dir);
+    }
+    for (const char* name : {"/guest-network", "/supplicant.conf", "/dhcp.sh", "/lease", "/lease.tmp"})
+        unlink((directory + name).c_str());
+    rmdir(control.c_str());
+    return rmdir(directory.c_str()) == 0;
+}
+}
+int android_wifi_remove_stale(const std::string& root) {
+    constexpr std::string_view prefix = "droidvm-wifi-";
+    std::vector<std::string> found;
+    if (DIR* dir = opendir(root.c_str())) {
+        while (const auto* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            if (name.starts_with(prefix) && name.size() == prefix.size() + 6) found.push_back(root + "/" + name);
+        }
+        closedir(dir);
+    }
+    int removed = 0;
+    for (const auto& path : found) {
+        // Others can write to root, so only this user's real directories count.
+        Fd directory(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        struct stat info{};
+        if (directory.get() < 0 || fstat(directory.get(), &info) != 0 || info.st_uid != geteuid()) continue;
+        if (flock(directory.get(), LOCK_EX | LOCK_NB) == 0 && remove_session(path)) ++removed;
+    }
+    return removed;
+}
+#endif
+
+std::optional<AndroidWifiLease> android_wifi_guest_lease(const std::string& event) {
+    std::istringstream in(event);
+    std::vector<std::string> fields;
+    for (std::string line; std::getline(in, line);) fields.push_back(trim(line));
+    if (fields.size() != 6 || (fields[0] != "bound" && fields[0] != "renew")) return {};
+    // These come from a foreign network and become command arguments.
+    const auto parse = [](const std::string& text) -> std::optional<unsigned> {
+        std::istringstream parts(text); unsigned out = 0; int count = 0;
+        for (std::string part; std::getline(parts, part, '.'); ++count) {
+            if (part.empty() || part.size() > 3 || part.find_first_not_of("0123456789") != std::string::npos || std::stoi(part) > 255) return {};
+            out = out << 8 | static_cast<unsigned>(std::stoi(part));
+        }
+        if (count != 4 || text.back() == '.') return {};
+        return out;
+    };
+    const auto gateways = words(fields[3]);
+    if (gateways.empty()) return {};
+    const auto ip = parse(fields[1]), mask = parse(fields[2]), gateway = parse(gateways.front());
+    if (!ip || !mask || !gateway || !*mask || (~*mask & (~*mask + 1)) != 0 || *ip >> 24 == 0 || *ip >> 24 == 127 || *ip >> 28 >= 14 || *gateway == 0) return {};
+    AndroidWifiLease lease{fields[1], gateways.front(), 0};
+    for (auto bits = *mask; bits & 0x80000000u; bits <<= 1) ++lease.prefix;
+    return lease;
+}
+
 void AndroidWifiKeeper::connected(unsigned lease) {
     selected_ = associated_ = confirmed_ = true;
     lease_until_ = link_.now() + std::chrono::seconds(lease) - 15s;
@@ -116,6 +181,15 @@ std::string AndroidWifiKeeper::step() {
         if (!relaunch_at_ || now >= *relaunch_at_) { relaunch_at_ = now + 10s; link_.launch_supplicant(); }
         return "Wi-Fi supplicant exited, restarting it";
     }
+    if (link_.guest_network()) {
+        // The radio is where a guest wants it. Start over once it is back.
+        if (!guest_ && dynamic) link_.stop_dhcp();
+        guest_ = true;
+        link_.serve_guest();
+        selected_ = associated_ = confirmed_ = false; confirm_by_.reset(); dhcp_at_.reset();
+        return "a VM is using another Wi-Fi network";
+    }
+    if (guest_) { link_.restore_address(); guest_ = false; }
     if (dynamic) {
         if (const auto event = link_.lease_event()) {
             unsigned lease = 0;
@@ -335,9 +409,12 @@ public:
             extra_block = build_network_block_from_store(file(wifi_store_path), plan_["ssid"].asString());
             need(!extra_block.empty(), "persisted network not found in supplicant config or WifiConfigStore");
         }
+        android_wifi_remove_stale();
         char path[] = "/data/local/tmp/droidvm-wifi-XXXXXX";
         need(mkdtemp(path) != nullptr, "cannot create session directory");
         directory_ = path;
+        lock_ = Fd(open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        need(lock_.get() >= 0 && flock(lock_.get(), LOCK_EX | LOCK_NB) == 0, "cannot lock session directory");
         // Parent remains root-owned, while the vendor process drops to AID_WIFI.
         need(chmod(path, 0711) == 0, "cannot make session traversable");
         const auto control = directory_ + "/control";
@@ -399,19 +476,23 @@ public:
         return keeper_.check();
     }
     void stop() override {
+        // Android configures the interface anew; only the guest's address must not stay.
+        try { drop_guest_address(); } catch (const std::exception&) {}
         if (dhcp_) { dhcp_->stop(); dhcp_.reset(); }
         if (supplicant_) { supplicant_->stop(); supplicant_.reset(); }
         if (directory_.empty()) return;
-        for (const auto& path : {"/control/" + iface(), std::string("/supplicant.conf"), std::string("/dhcp.sh"), std::string("/lease"), std::string("/lease.tmp")})
-            unlink((directory_ + path).c_str());
-        rmdir((directory_ + "/control").c_str());
-        rmdir(directory_.c_str()); directory_.clear();
+        remove_session(directory_);
+        directory_.clear(); lock_ = Fd();
     }
 private:
     Json::Value plan_;
     std::string directory_;
+    Fd lock_; // while held, the directory is not stale
     std::unique_ptr<Child> supplicant_, dhcp_;
-    timespec lease_stamp_{};
+    timespec lease_stamp_{}, chosen_{};
+    bool away_ = false; // on a guest's network, without the original address
+    std::string guest_address_;
+    std::vector<std::string> routes_; // of the original network
     AndroidWifiKeeper keeper_;
     std::string iface() const { return plan_["interface"].asString(); }
     std::unique_ptr<Child> launch(std::vector<std::string> argv) {
@@ -432,7 +513,9 @@ private:
     }
     Time now() override { return Clock::now(); }
     bool supplicant_alive() override { return supplicant_ && !supplicant_->poll_exit(); }
+    bool guest_network() override { return access((directory_ + "/guest-network").c_str(), F_OK) == 0; }
     void launch_supplicant() override {
+        unlink((directory_ + "/guest-network").c_str());
         unlink((directory_ + "/control/" + iface()).c_str());
         supplicant_ = launch({supplicant_path, "-i", iface(), "-D", "nl80211", "-c", directory_ + "/supplicant.conf", "-O", directory_ + "/control"});
     }
@@ -457,10 +540,75 @@ private:
         return addresses.find("inet " + plan_["cidr"].asString() + " ") != std::string::npos;
     }
     bool dhcp_alive() override { return dhcp_ && !dhcp_->poll_exit(); }
-    void launch_dhcp() override {
+    void launch_dhcp() override { run_dhcp({"-r", plan_["ip"].asString()}); }
+    void run_dhcp(const std::vector<std::string>& extra) {
         unlink((directory_ + "/lease").c_str());
         lease_stamp_ = {};
-        dhcp_ = launch({plan_["busybox"].asString(), "udhcpc", "-f", "-i", iface(), "-r", plan_["ip"].asString(), "-s", directory_ + "/dhcp.sh"});
+        std::vector<std::string> args{plan_["busybox"].asString(), "udhcpc", "-f", "-i", iface(), "-s", directory_ + "/dhcp.sh"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        dhcp_ = launch(std::move(args));
+    }
+    // Android keeps the routes of an interface in a table named after it.
+    std::vector<std::string> route(std::vector<std::string> words) {
+        std::vector<std::string> args{"/system/bin/ip", "-4", "route"};
+        args.insert(args.end(), words.begin(), words.end());
+        for (const auto& word : {std::string("table"), iface()}) args.push_back(word);
+        return args;
+    }
+    void drop_guest_address() {
+        if (guest_address_.empty()) return;
+        run({"/system/bin/ip", "addr", "del", std::exchange(guest_address_, {}), "dev", iface()});
+    }
+    void serve_guest() override {
+        if (!plan_["busybox"].isString()) return; // bridged VMs do without
+        struct stat chosen{};
+        if (stat((directory_ + "/guest-network").c_str(), &chosen) != 0) return;
+        if (!away_) {
+            std::istringstream lines(run(route({"show"})));
+            routes_.clear();
+            for (std::string line; std::getline(lines, line);) if (!trim(line).empty()) routes_.push_back(trim(line));
+            away_ = true;
+            // Traffic must not leave with an address of the other network.
+            run({"/system/bin/ip", "addr", "del", plan_["cidr"].asString(), "dev", iface()});
+        }
+        if (chosen.st_mtim.tv_sec != chosen_.tv_sec || chosen.st_mtim.tv_nsec != chosen_.tv_nsec) {
+            chosen_ = chosen.st_mtim;
+            stop_dhcp();
+            drop_guest_address();
+        }
+        const auto status = cli("status");
+        if (field(status, "wpa_state=") != "COMPLETED" || field(status, "id=") == "0") return;
+        if (!dhcp_alive()) run_dhcp({});
+        const auto event = lease_event();
+        const auto lease = event ? android_wifi_guest_lease(*event) : std::nullopt;
+        if (!lease) return;
+        const auto address = lease->ip + "/" + std::to_string(lease->prefix);
+        if (address != guest_address_) {
+            drop_guest_address();
+            run({"/system/bin/ip", "addr", "add", address, "dev", iface()});
+            guest_address_ = address;
+        }
+        run(route({"replace", lease->gateway, "dev", iface(), "scope", "link"}));
+        run(route({"replace", "default", "via", lease->gateway, "dev", iface()}));
+    }
+    void restore_address() override {
+        if (!away_) return;
+        stop_dhcp();
+        drop_guest_address();
+        chosen_ = {};
+        run(route({"flush"}));
+        run({"/system/bin/ip", "addr", "replace", plan_["cidr"].asString(), "dev", iface(), "valid_lft", "forever", "preferred_lft", "forever"});
+        // Link routes first: the default route needs one to its gateway.
+        for (const bool gateway : {false, true})
+            for (const auto& line : routes_) {
+                if ((line.find(" via ") != std::string::npos) != gateway) continue;
+                std::vector<std::string> args{"replace"};
+                std::istringstream in(line);
+                for (std::string word; in >> word;) args.push_back(word);
+                if (line.find(" dev ") == std::string::npos) { args.push_back("dev"); args.push_back(iface()); }
+                run(route(std::move(args)));
+            }
+        away_ = false;
     }
     void stop_dhcp() override { if (dhcp_) { dhcp_->stop(); dhcp_.reset(); } }
     std::optional<std::string> lease_event() override {
@@ -537,13 +685,13 @@ Json::Value android_wifi_plan() {
         for (const auto& value : words(values)) if (ipv4(value)) dns += (dns.empty() ? "" : " ") + value;
     }
     need(!dns.empty(), "retained IPv4 DNS unavailable"); plan["dns"] = dns;
-    if (plan["dynamic"].asBool()) {
+    {
         for (const char* path : {"/data/adb/ksu/bin/busybox", "/data/adb/magisk/busybox", "/data/adb/ap/bin/busybox"}) {
             if (access(path, X_OK) != 0) continue;
             const auto applets = run({path, "--list"});
             if (("\n" + applets).find("\nudhcpc\n") != std::string::npos) { plan["busybox"] = path; break; }
         }
-        need(plan["busybox"].isString(), "DHCP renewal client unavailable");
+        need(!plan["dynamic"].asBool() || plan["busybox"].isString(), "DHCP renewal client unavailable");
     }
     run({"/system/bin/ping", "-c", "1", "-W", "2", gateway}, 3s);
     return plan;
