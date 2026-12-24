@@ -1085,6 +1085,9 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
             context_.warn("VM " + id_ + ": GNSS port could not be opened; the VM starts without it: " + error.what());
         }
     }
+    // crosvm inherits this process's groups, so before anything is spawned for the VM.
+    if (const auto warning = leave_background_groups(); !warning.empty())
+        context_.warn("VM " + id_ + ": " + warning + "; the VM may run slowly");
     // crosvm opens <cgroup>/tasks and never creates it; the flag needs this first.
     std::string cgroup_warning;
     run.gpu_cgroup_path = prepare_gpu_cgroup(config, cgroup_warning);

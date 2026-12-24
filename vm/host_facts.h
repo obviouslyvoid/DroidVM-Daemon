@@ -31,6 +31,11 @@ std::vector<std::string> host_key_devices(const std::string& directory = "/dev/i
 int64_t trackpad_side_units();
 // The phone's touch panel reports ABS_MT_TOUCH_MAJOR with a range.
 bool host_touch_reports_contact_size();
+// Moves this process, and so the VMs it starts from now on, out of Android's
+// background cpuset and blkio groups. An app that restarts the daemon can pass
+// its own group on, and the background cpuset is the little cores only: no vCPU
+// could then be pinned to a big one. Returns a warning, empty when all is well.
+std::string leave_background_groups(const std::string& membership = "/proc/self/cgroup", const std::string& mounts = "/dev");
 // CrosvmBackendInstance.prepareGpuCgroup without a shell: the cpuset path
 // crosvm may join, or empty (soft failure, reason in warning).
 std::optional<std::string> prepare_gpu_cgroup(const Json::Value& config, std::string& warning);

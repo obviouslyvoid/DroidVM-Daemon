@@ -11,6 +11,7 @@
 #include "transport/dispatcher.h"
 #include "vm/qemu_command.h"
 #include "vm/command_common.h"
+#include "vm/host_facts.h"
 #include <atomic>
 #include <dirent.h>
 #include <future>
@@ -2066,6 +2067,45 @@ void revisioned_batch_adapter() {
     assert_error(dispatcher.execute(session, "vm_config_status", {}), "UNAUTHENTICATED");
 }
 }
+void background_groups_contract() {
+    // A daemon an app restarted sits in the background cpuset: a VM started from it must not.
+    const auto root = std::filesystem::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/data/local/tmp") /
+        ("droidvm-groups-" + std::to_string(getpid()));
+    std::filesystem::create_directories(root / "cpuset"); std::filesystem::create_directories(root / "blkio");
+    const auto put = [&](const char* text) { std::ofstream(root / "self") << text; };
+    const auto moved = [&](const char* name) {
+        std::ifstream in(root / name / "cgroup.procs"); std::string pid; in >> pid; return pid;
+    };
+    const auto self = (root / "self").string(), mounts = root.string();
+    put("5:freezer:/\n4:cpuset:/\n2:cpu:/background\n1:blkio:/\n0::/\n");
+    check(vm::leave_background_groups(self, mounts).empty() && moved("cpuset").empty() && moved("blkio").empty(), "normal groups are left alone");
+    put("5:freezer:/\n4:cpuset:/background\n2:cpu:/\n1:blkio:/low\n0::/\n");
+    check(vm::leave_background_groups(self, mounts).empty(), "no warning after a move");
+    check(moved("cpuset") == std::to_string(getpid()) && moved("blkio") == moved("cpuset"), "moved to the root groups");
+    check(vm::leave_background_groups(self, mounts + "/absent").find("/background") != std::string::npos, "a failed move is reported");
+    std::filesystem::remove_all(root);
+}
+void xclipse_msi_contract() {
+    // Exynos guests get an MSI line per device; XHEE's KVM and an old crosvm keep INTx.
+    Json::Value config;
+    config["id"] = random_id(true); config["name"] = "xclipse-msi";
+    config["hypervisor"] = "KVM";
+    vm::HostFacts host;
+    host.has_kvm = true; host.has_sgpu = true; host.crosvm_mbi_spis = true;
+    const auto spis = [&] {
+        const auto launch = vm::crosvm_command(config, {}, {}, host);
+        const auto found = std::find(launch.argv.begin(), launch.argv.end(), "--mbi-spis");
+        return found == launch.argv.end() || found + 1 == launch.argv.end() ? std::string() : *(found + 1);
+    };
+    check(spis() == "64", "an Exynos VM gets the MSI frame");
+    config["pci_msi"] = false;
+    check(spis().empty(), "pci_msi switches it off");
+    config.removeMember("pci_msi");
+    host.crosvm_mbi_spis = false;
+    check(spis().empty(), "a crosvm without the option is not given it");
+    host.crosvm_mbi_spis = true; host.has_sgpu = false;
+    check(spis().empty(), "another KVM host keeps INTx");
+}
 void xring_o1_launch_contract() {
     // O1 runs on KVM (the XHEE shim's /dev/kvm) and is told apart by host.soc_name alone --
     // crosvm_command's xring_o1(). Every rule checked below fires on that one fact, so that
@@ -2397,6 +2437,6 @@ int main() {
         {"persistent_busy_and_unchanged", persistent_busy_and_unchanged},
         {"persistent_publication_and_writers", persistent_publication_and_writers},
         {"revisioned_batch_adapter", revisioned_batch_adapter},
-        {"xring_o1_launch_contract", xring_o1_launch_contract},
+        {"background_groups_contract", background_groups_contract}, {"xclipse_msi_contract", xclipse_msi_contract}, {"xring_o1_launch_contract", xring_o1_launch_contract},
         {"daemon_bugfix_contracts", daemon_bugfix_contracts}});
 }

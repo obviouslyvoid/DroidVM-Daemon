@@ -241,6 +241,25 @@ void write_text(const std::string& path, const std::string& value) {
     out << value << '\n';
 }
 }
+std::string leave_background_groups(const std::string& membership, const std::string& mounts) {
+    std::string warning;
+    // cgroup v1 lines, "4:cpuset:/background". Not read_text: a proc file has no size.
+    std::ifstream in(membership);
+    for (std::string line; std::getline(in, line);) {
+        for (const std::string name : {"cpuset", "blkio"}) {
+            const auto at = line.find(":" + name + ":");
+            if (at == std::string::npos) continue;
+            const auto group = line.substr(at + name.size() + 2);
+            if (group == "/") continue;
+            const auto file = mounts + "/" + name + "/cgroup.procs";
+            std::ofstream out(file);
+            out << getpid() << '\n';
+            out.flush();
+            if (!out) warning += (warning.empty() ? "" : "; ") + ("cannot leave the " + name + " group " + group + " through " + file);
+        }
+    }
+    return warning;
+}
 std::optional<std::string> prepare_gpu_cgroup(const Json::Value& config, std::string& warning) {
     warning.clear();
     if (!config::boolean(config, "gpu_cgroup_enabled") || !command::screen_enabled(config, "gpu-0")) return {};
