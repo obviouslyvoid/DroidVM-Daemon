@@ -1289,14 +1289,16 @@ struct Builder {
         launch.gnss = true;
     }
 
-    // PCI MSI/MSI-X on Gunyah (pci_msi, on unless switched off): crosvm's
+    // PCI MSI/MSI-X on Gunyah and Exynos (pci_msi, on unless switched off): crosvm's
     // --mbi-spis puts a GICv2m-style MSI frame in front of mbi_spis SPIs, so
     // each virtio-pci queue and the xHCI get an edge interrupt of their own
     // instead of sharing INTx lines. Each guest finds the frame or not (Linux
     // by the device tree's msi-parent, Windows by the GIC MSI Frame
     // edk2-gunyah writes into the MADT), and one that knows neither keeps
-    // INTx. Only Gunyah has the frame -- the other irq chips refuse it -- and a
-    // count the user put in extra_options wins.
+    // INTx. A count the user put in extra_options wins.
+    //
+    // On the Exynos KVM a shared INTx line can lose an interrupt for good under
+    // load, which kills the guest's USB controller; an MSI has a line to itself.
     //
     // Gunyah takes a VM's irqfds only from the device tree at start, which
     // grows it by about 9 KB; EDK2's PrePi copies the tree into the room after
@@ -1306,7 +1308,7 @@ struct Builder {
     static constexpr int mbi_spis = 64;
     static constexpr int64_t mbi_min_firmware_code_offset = 0x20000;
     void mbi(CrosvmLaunch& launch) {
-        if (!gunyah || !boolean(item, "pci_msi", true)) return;
+        if (!(gunyah || xclipse()) || !boolean(item, "pci_msi", true)) return;
         const auto& options = member(item, "extra_options");
         if (options.isArray()) for (const auto& option : options) if (option.isString() && option.asString() == "--mbi-spis") return;
         if (!host.crosvm_mbi_spis) {

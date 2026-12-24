@@ -101,7 +101,7 @@ struct HostFacts {
     // force-feedback virtio-input device). Without it the row is skipped.
     bool crosvm_input_vibrator = false;
     // The installed crosvm lists --mbi-spis (a GICv2m-style MSI frame for
-    // Gunyah). Without it a Gunyah VM's PCI devices keep INTx.
+    // Gunyah and Exynos). Without it a VM's PCI devices keep INTx.
     bool crosvm_mbi_spis = false;
     // firmware_code_offset() of the UEFI image this launch boots (the
     // configured firmware or edk2-gunyah.fd); -1 unknown or not an
