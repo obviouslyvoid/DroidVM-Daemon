@@ -1042,6 +1042,7 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         };
         host.crosvm_uvc_camera = supported("--uvc-camera");
         host.crosvm_usb_wifi = supported("--usb-wifi");
+        host.crosvm_sbs_battery = supported("sbs=true");
         host.crosvm_trackpad_contacts = supported("contacts");
         host.crosvm_trackpad_touch_size = supported("touch-size");
         host.crosvm_trackpad_haptics = supported("haptics");

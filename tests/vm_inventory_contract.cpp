@@ -2106,6 +2106,24 @@ void xclipse_msi_contract() {
     host.crosvm_mbi_spis = true; host.has_sgpu = false;
     check(spis().empty(), "another KVM host keeps INTx");
 }
+void battery_contract() {
+    // One row, one --battery; the I2C battery only from a crosvm that has it.
+    Json::Value config;
+    config["id"] = random_id(true); config["name"] = "battery";
+    config["hypervisor"] = "KVM";
+    config["peripherals"][0]["type"] = "GOLDFISH_BATTERY";
+    config["peripherals"][1]["type"] = "GOLDFISH_BATTERY";
+    vm::HostFacts host;
+    host.has_kvm = true;
+    const auto battery = [&] {
+        const auto launch = vm::crosvm_command(config, {}, {}, host);
+        check(std::count(launch.argv.begin(), launch.argv.end(), "--battery") == 1, "a VM has one battery");
+        return *(std::find(launch.argv.begin(), launch.argv.end(), "--battery") + 1);
+    };
+    check(battery() == "type=goldfish", "a crosvm without the I2C battery is not asked for it");
+    host.crosvm_sbs_battery = true;
+    check(battery() == "type=goldfish,sbs=true", "Linux guests get the I2C battery");
+}
 void xring_o1_launch_contract() {
     // O1 runs on KVM (the XHEE shim's /dev/kvm) and is told apart by host.soc_name alone --
     // crosvm_command's xring_o1(). Every rule checked below fires on that one fact, so that
@@ -2437,6 +2455,6 @@ int main() {
         {"persistent_busy_and_unchanged", persistent_busy_and_unchanged},
         {"persistent_publication_and_writers", persistent_publication_and_writers},
         {"revisioned_batch_adapter", revisioned_batch_adapter},
-        {"background_groups_contract", background_groups_contract}, {"xclipse_msi_contract", xclipse_msi_contract}, {"xring_o1_launch_contract", xring_o1_launch_contract},
+        {"background_groups_contract", background_groups_contract}, {"xclipse_msi_contract", xclipse_msi_contract}, {"battery_contract", battery_contract}, {"xring_o1_launch_contract", xring_o1_launch_contract},
         {"daemon_bugfix_contracts", daemon_bugfix_contracts}});
 }

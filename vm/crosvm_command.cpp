@@ -1083,7 +1083,10 @@ struct Builder {
             // phone's (charge level, charging, health). crosvm has one battery
             // device, so one per VM; a VM configured before the row existed
             // passes --battery among its extra options, and then the row adds
-            // nothing.
+            // nothing. sbs=true shows the same battery a second way, as a Smart
+            // Battery on an I2C bus: Fedora, Debian and the like build no
+            // goldfish driver, but do have one for that. Guests that use the
+            // device tree and know neither, and ACPI guests, never notice it.
             if (type == "GOLDFISH_BATTERY") {
                 if (battery_done) continue;
                 battery_done = true;
@@ -1092,7 +1095,7 @@ struct Builder {
                     continue;
                 }
                 args.push_back("--battery");
-                args.push_back("type=goldfish");
+                args.push_back(host.crosvm_sbs_battery ? "type=goldfish,sbs=true" : "type=goldfish");
                 continue;
             }
             // USB_CAMERA: one emulated USB (UVC) camera per row on crosvm's

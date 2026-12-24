@@ -73,6 +73,7 @@ struct HostFacts {
     // it reject the whole command line, so camera rows are skipped instead.
     bool crosvm_uvc_camera = false;
     bool crosvm_usb_wifi = false; // --usb-wifi
+    bool crosvm_sbs_battery = false; // --battery sbs=true
     // The installed crosvm's trackpad device takes contacts=N (a multi-finger
     // trackpad) and touch-size=BOOL. Without contacts the console's trackpad
     // mode has no device to drive, so none is emitted.
