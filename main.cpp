@@ -575,8 +575,9 @@ int main(int argc, char** argv) {
                 tool_data_dir = context.data_dir;
                 // The Android panel is global host state as well; one owner per device.
                 if (same) {
-                    android_display = std::make_unique<droidvm::AndroidDisplayService>(tasks,
-                        droidvm::android_display_real_io("/proc/self/exe", context.run_dir));
+                    auto display_io = droidvm::android_display_real_io("/proc/self/exe", context.run_dir);
+                    display_io.log = [&](const std::string& text) { if (log) log->write("INFO", text); };
+                    android_display = std::make_unique<droidvm::AndroidDisplayService>(tasks, std::move(display_io));
                     context.android_display = android_display.get();
                 }
                 // The USB gadget is global host state: only the app's own data directory owns the pool.

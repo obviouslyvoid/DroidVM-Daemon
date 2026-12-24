@@ -455,6 +455,11 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
             const auto line = handle->read_line(1s);
             if (!line) continue;
             if (line->empty()) break;
+            if (line->starts_with("wifi ")) {
+                // The session and its VM continue without a network.
+                if (io.log) io.log("Wi-Fi: " + line->substr(5));
+                continue;
+            }
             if (line->starts_with("progress ")) {
                 std::lock_guard lock(mutex);
                 progress = line->substr(9);
@@ -1398,6 +1403,7 @@ int android_display_sentinel_main() {
     bool had_usb_partner = usb_partner_present();
     const std::string udc_name = find_udc_name();
     bool wifi_started = false;
+    std::string wifi_state;
     bool stop_loop_armed = false;
     ExynosPerfSession exynos_perf;
     std::optional<std::chrono::steady_clock::time_point> power_since;
@@ -1564,8 +1570,12 @@ int android_display_sentinel_main() {
                     break;
                 }
             }
-            try { if (wifi_started) wifi->check(); }
-            catch (const std::exception& error) { reason = error.what(); break; }
+            if (wifi_started) {
+                // Losing Wi-Fi must not cost the user a running VM: report it and keep reconnecting.
+                std::string state;
+                try { state = wifi->check(); } catch (const std::exception& error) { state = error.what(); }
+                if (state != wifi_state) { wifi_state = state; say("wifi " + (state.empty() ? "online" : state)); }
+            }
             if (plan.auto_restore_seconds > 0 && now - started >= std::chrono::seconds(plan.auto_restore_seconds)) { reason = "auto-restore deadline"; break; }
             if (plan.restore_on_network_loss) {
                 const auto state = operstate(io, plan.network_interface);

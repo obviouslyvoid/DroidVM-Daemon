@@ -86,6 +86,70 @@ bool android_wifi_lease_matches(const Json::Value& plan, const std::string& even
     } catch (...) { return false; }
 }
 
+void AndroidWifiKeeper::connected(unsigned lease) {
+    selected_ = associated_ = confirmed_ = true;
+    lease_until_ = link_.now() + std::chrono::seconds(lease) - 15s;
+}
+
+std::string AndroidWifiKeeper::check() {
+    try { return step(); }
+    catch (const std::exception& error) { return error.what(); }
+}
+
+std::string AndroidWifiKeeper::hold(const std::string& why) {
+    held_ = why; retry_at_ = link_.now() + 60s;
+    selected_ = associated_ = confirmed_ = false; confirm_by_.reset();
+    link_.stop_dhcp();
+    link_.disconnect();
+    return why;
+}
+
+std::string AndroidWifiKeeper::step() {
+    const auto now = link_.now();
+    const bool dynamic = plan_["dynamic"].asBool();
+    if (retry_at_) {
+        if (now < *retry_at_) return held_;
+        retry_at_.reset();
+    }
+    if (!link_.supplicant_alive()) {
+        selected_ = associated_ = false;
+        if (!relaunch_at_ || now >= *relaunch_at_) { relaunch_at_ = now + 10s; link_.launch_supplicant(); }
+        return "Wi-Fi supplicant exited, restarting it";
+    }
+    if (dynamic) {
+        if (const auto event = link_.lease_event()) {
+            unsigned lease = 0;
+            if (android_wifi_lease_matches(plan_, *event, lease)) {
+                confirmed_ = true; confirm_by_.reset();
+                lease_until_ = now + std::chrono::seconds(lease) - 15s;
+            } else if (event->starts_with("bound\n") || event->starts_with("renew\n")) {
+                return hold("the network assigned a different address, gateway or DNS");
+            } else {
+                confirmed_ = false; // deconfig, leasefail or nak
+            }
+        }
+        if (now >= lease_until_) confirmed_ = false;
+    }
+    if (!selected_ && !(selected_ = link_.select_network())) return "Wi-Fi supplicant is not ready";
+    if (!link_.associated()) {
+        associated_ = false; confirm_by_.reset();
+        return "Wi-Fi is not connected";
+    }
+    const bool returned = !associated_;
+    associated_ = true;
+    if (dynamic) {
+        // An idle DHCP client can take a while to notice the network is back.
+        if (returned && !confirmed_) { link_.stop_dhcp(); dhcp_at_.reset(); }
+        if (!link_.dhcp_alive() && (!dhcp_at_ || now >= *dhcp_at_)) { dhcp_at_ = now + 10s; link_.launch_dhcp(); }
+        if (!confirmed_) {
+            if (!confirm_by_) confirm_by_ = now + 30s;
+            if (now >= *confirm_by_) return hold("DHCP did not confirm the address");
+            return "waiting for DHCP";
+        }
+    }
+    return link_.address_present() ? std::string() : "the IPv4 address disappeared";
+}
+
 #ifdef __ANDROID__
 namespace {
 constexpr const char* config_path = "/data/vendor/wifi/wpa/wpa_supplicant.conf";
@@ -260,9 +324,9 @@ std::string field(const std::string& text, const std::string& prefix) {
 bool ipv4(const std::string& text) { in_addr addr{}; return inet_pton(AF_INET, text.c_str(), &addr) == 1; }
 std::string property(const char* name) { char value[PROP_VALUE_MAX]{}; __system_property_get(name, value); return value; }
 
-class Wifi final : public AndroidWifiSession {
+class Wifi final : public AndroidWifiSession, private AndroidWifiLink {
 public:
-    explicit Wifi(Json::Value plan) : plan_(std::move(plan)) {}
+    explicit Wifi(Json::Value plan) : plan_(std::move(plan)), keeper_(*this, plan_) {}
     ~Wifi() override { try { stop(); } catch (...) {} }
     void prepare() {
         auto config = file(config_path);
@@ -299,47 +363,40 @@ public:
             std::this_thread::sleep_for(100ms);
         }
         need(property("init.svc.zygote") == "stopped", "zygote must exit before Wi-Fi handoff");
-        supplicant_ = launch({supplicant_path, "-i", iface(), "-D", "nl80211", "-c", directory_ + "/supplicant.conf", "-O", directory_ + "/control"});
+        launch_supplicant();
         const auto connected_by = Clock::now() + 25s;
         bool selected = false;
         for (;;) {
             need(!supplicant_->poll_exit(), "standalone supplicant exited");
             need(Clock::now() < connected_by, "AP association timed out");
-            if (!selected) {
-                try {
-                    if (trim(cli("ping")) == "PONG") {
-                        need(trim(cli("ap_scan", "1")) == "OK", "cannot enable scanning");
-                        // The preflight accepted exactly one matching network block.
-                        need(trim(cli("select_network", "0")) == "OK", "cannot select saved network");
-                        need(trim(cli("reconnect")) == "OK", "cannot connect saved network");
-                        selected = true;
-                    }
-                } catch (const std::exception&) {}
-            }
+            if (!selected) selected = select_network();
             if (selected && field(cli("status"), "wpa_state=") == "COMPLETED") break;
             std::this_thread::sleep_for(250ms);
         }
+        unsigned lease = 0;
         if (plan_["dynamic"].asBool()) {
-            dhcp_ = launch({plan_["busybox"].asString(), "udhcpc", "-f", "-i", iface(), "-r", plan_["ip"].asString(), "-s", directory_ + "/dhcp.sh"});
+            launch_dhcp();
             const auto deadline = Clock::now() + 20s;
-            while (!leased_) {
-                check_lease();
+            while (!lease) {
+                need(dhcp_alive(), "DHCP client exited");
+                const auto event = lease_event();
+                if (event && !event->starts_with("deconfig\n"))
+                    need(android_wifi_lease_matches(plan_, *event, lease), "DHCP address, gateway or DNS changed");
                 need(Clock::now() < deadline, "DHCP did not confirm the retained address");
-                if (!leased_) std::this_thread::sleep_for(200ms);
+                if (!lease) std::this_thread::sleep_for(200ms);
             }
+            // The kernel would drop the address and its routes with the lease, and
+            // nothing could restore them. The keeper tracks the lease instead.
+            run({"/system/bin/ip", "addr", "change", plan_["cidr"].asString(), "dev", iface(), "valid_lft", "forever", "preferred_lft", "forever"});
         }
-        verify_link();
+        need(associated(), "not associated to the original network");
+        need(address_present(), "retained IPv4 address disappeared");
         run({"/system/bin/ping", "-c", "1", "-W", "2", plan_["gateway"].asString()}, 3s);
+        keeper_.connected(lease);
     }
-    void check() override {
-        need(supplicant_ && !supplicant_->poll_exit(), "standalone supplicant exited");
-        check_lease();
-        // Allow the supplicant to reconnect after a transient AP disconnect.
-        try { verify_link(); disconnected_ = {}; }
-        catch (const std::exception&) {
-            if (disconnected_ == Clock::time_point{}) disconnected_ = Clock::now();
-            need(Clock::now() - disconnected_ < 30s, "Wi-Fi association lost for 30 seconds");
-        }
+    std::string check() override {
+        need(supplicant_ != nullptr, "session not started");
+        return keeper_.check();
     }
     void stop() override {
         if (dhcp_) { dhcp_->stop(); dhcp_.reset(); }
@@ -354,9 +411,8 @@ private:
     Json::Value plan_;
     std::string directory_;
     std::unique_ptr<Child> supplicant_, dhcp_;
-    bool leased_ = false;
     timespec lease_stamp_{};
-    Clock::time_point lease_until_{}, disconnected_{};
+    AndroidWifiKeeper keeper_;
     std::string iface() const { return plan_["interface"].asString(); }
     std::unique_ptr<Child> launch(std::vector<std::string> argv) {
         Fd null(open("/dev/null", O_RDWR | O_CLOEXEC)); need(null.get() >= 0, "cannot open null stdio");
@@ -374,36 +430,46 @@ private:
         if (!value.empty()) wire += " " + value;
         return wpa_ctrl_command(directory_ + "/control", iface(), wire);
     }
-    void verify_link() {
+    Time now() override { return Clock::now(); }
+    bool supplicant_alive() override { return supplicant_ && !supplicant_->poll_exit(); }
+    void launch_supplicant() override {
+        unlink((directory_ + "/control/" + iface()).c_str());
+        supplicant_ = launch({supplicant_path, "-i", iface(), "-D", "nl80211", "-c", directory_ + "/supplicant.conf", "-O", directory_ + "/control"});
+    }
+    bool select_network() override {
+        try {
+            // The preflight accepted exactly one matching network block.
+            return trim(cli("ping")) == "PONG" && trim(cli("ap_scan", "1")) == "OK" &&
+                trim(cli("select_network", "0")) == "OK" && trim(cli("reconnect")) == "OK";
+        } catch (const std::exception&) { return false; }
+    }
+    void disconnect() override { need(trim(cli("disconnect")) == "OK", "cannot disconnect"); }
+    bool associated() override {
         if (access(iw_path, X_OK) == 0) {
             const auto link = run({iw_path, "dev", iface(), "link"});
-            need(link.starts_with("Connected to ") && field(link, "SSID:") == plan_["ssid"].asString(), "not associated to the original network");
-        } else {
-            const auto st = cli("status");
-            need(field(st, "wpa_state=") == "COMPLETED" && field(st, "ssid=") == plan_["ssid"].asString(), "not associated to the original network");
+            return link.starts_with("Connected to ") && field(link, "SSID:") == plan_["ssid"].asString();
         }
-        const auto addresses = run({"/system/bin/ip", "-4", "-o", "addr", "show", "dev", iface()});
-        need(addresses.find("inet " + plan_["cidr"].asString() + " ") != std::string::npos, "retained IPv4 address disappeared");
+        const auto st = cli("status");
+        return field(st, "wpa_state=") == "COMPLETED" && field(st, "ssid=") == plan_["ssid"].asString();
     }
-    void check_lease() {
-        if (!dhcp_) return;
-        need(!dhcp_->poll_exit(), "DHCP client exited");
+    bool address_present() override {
+        const auto addresses = run({"/system/bin/ip", "-4", "-o", "addr", "show", "dev", iface()});
+        return addresses.find("inet " + plan_["cidr"].asString() + " ") != std::string::npos;
+    }
+    bool dhcp_alive() override { return dhcp_ && !dhcp_->poll_exit(); }
+    void launch_dhcp() override {
+        unlink((directory_ + "/lease").c_str());
+        lease_stamp_ = {};
+        dhcp_ = launch({plan_["busybox"].asString(), "udhcpc", "-f", "-i", iface(), "-r", plan_["ip"].asString(), "-s", directory_ + "/dhcp.sh"});
+    }
+    void stop_dhcp() override { if (dhcp_) { dhcp_->stop(); dhcp_.reset(); } }
+    std::optional<std::string> lease_event() override {
         struct stat info{};
-        if (stat((directory_ + "/lease").c_str(), &info) == 0 &&
-            (info.st_mtim.tv_sec != lease_stamp_.tv_sec || info.st_mtim.tv_nsec != lease_stamp_.tv_nsec)) {
-            const auto event = file(directory_ + "/lease");
-            if (!(event.starts_with("deconfig\n") && !leased_)) {
-                unsigned lease = 0;
-                need(android_wifi_lease_matches(plan_, event, lease), "DHCP address, gateway or DNS changed, or lease lost");
-                // Renew only the existing address lifetime; keep Android policy
-                // routing, netd DNS, VM bridges and firewall rules intact.
-                run({"/system/bin/ip", "addr", "change", plan_["cidr"].asString(), "dev", iface(),
-                     "valid_lft", std::to_string(lease), "preferred_lft", std::to_string(lease)});
-                leased_ = true; lease_until_ = Clock::now() + std::chrono::seconds(lease - 15);
-            }
-            lease_stamp_ = info.st_mtim;
-        }
-        need(!leased_ || Clock::now() < lease_until_, "DHCP lease is expiring without renewal");
+        if (stat((directory_ + "/lease").c_str(), &info) != 0 ||
+            (info.st_mtim.tv_sec == lease_stamp_.tv_sec && info.st_mtim.tv_nsec == lease_stamp_.tv_nsec)) return {};
+        auto event = file(directory_ + "/lease");
+        lease_stamp_ = info.st_mtim;
+        return event;
     }
 };
 }

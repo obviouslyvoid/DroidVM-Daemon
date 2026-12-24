@@ -102,12 +102,84 @@ struct FakeWifi final : AndroidWifiSession {
         phone.log.push_back("wifi-start"); phone.wifi_started = true;
         if (phone.wifi_start_fails) throw std::runtime_error("Wi-Fi takeover failed");
     }
-    void check() override {}
+    std::string check() override { return {}; }
     void stop() override {
         std::lock_guard lock(phone.mutex);
         phone.log.push_back("wifi-stop"); phone.wifi_started = false;
     }
 };
+struct FakeWifiLink final : AndroidWifiLink {
+    Time clock = Time{} + 1000s;
+    bool supplicant = true, in_range = true, connected = true, address = true, dhcp = true, throws = false;
+    int supplicant_launches = 0, dhcp_launches = 0, disconnects = 0;
+    std::optional<std::string> event;
+    Time now() override { return clock; }
+    bool supplicant_alive() override { return supplicant; }
+    void launch_supplicant() override { ++supplicant_launches; supplicant = true; }
+    bool select_network() override { connected = true; return true; }
+    void disconnect() override { ++disconnects; connected = false; }
+    bool associated() override { if (throws) throw std::runtime_error("helper timed out"); return in_range && connected; }
+    bool address_present() override { return address; }
+    bool dhcp_alive() override { return dhcp; }
+    void launch_dhcp() override { ++dhcp_launches; dhcp = true; }
+    void stop_dhcp() override { dhcp = false; }
+    std::optional<std::string> lease_event() override { return std::exchange(event, std::nullopt); }
+};
+void check_wifi_keeper() {
+    Json::Value plan; plan["dynamic"] = true; plan["ip"] = "192.0.2.2"; plan["mask"] = "255.255.255.0";
+    plan["gateway"] = "192.0.2.1"; plan["dns"] = "192.0.2.1";
+    const std::string same = "bound\n192.0.2.2\n255.255.255.0\n192.0.2.1\n192.0.2.1\n3600\n";
+    const std::string other = "bound\n192.0.2.7\n255.255.255.0\n192.0.2.1\n192.0.2.1\n3600\n";
+    const auto pass = [](FakeWifiLink& link, AndroidWifiKeeper& keeper, std::chrono::seconds time) {
+        std::string state;
+        for (const auto until = link.clock + time; link.clock < until;) { link.clock += 2s; state = keeper.check(); }
+        return state;
+    };
+    {
+        FakeWifiLink link; AndroidWifiKeeper keeper(link, plan); keeper.connected(3600);
+        check(keeper.check().empty(), "a fresh connection is online");
+        link.in_range = false;
+        check(!pass(link, keeper, 600s).empty(), "losing the network is reported, not fatal");
+        link.in_range = true;
+        check(pass(link, keeper, 2s).empty() && link.dhcp_launches == 0, "a short loss resumes on the valid lease");
+        link.in_range = false; pass(link, keeper, 7200s); link.in_range = true;
+        check(!pass(link, keeper, 2s).empty() && link.dhcp_launches == 1, "an expired lease is confirmed again before use");
+        link.event = "deconfig\n\n\n\n\n\n"; pass(link, keeper, 2s); link.event = same;
+        check(pass(link, keeper, 2s).empty(), "the same address brings the network back");
+    }
+    {
+        FakeWifiLink link; AndroidWifiKeeper keeper(link, plan); keeper.connected(3600);
+        link.event = other;
+        check(!keeper.check().empty() && link.disconnects == 1 && !link.dhcp, "a different address is never used");
+        check(!pass(link, keeper, 50s).empty() && !link.connected, "the network is left alone between attempts");
+        pass(link, keeper, 14s); link.event = same;
+        check(link.connected && link.dhcp && pass(link, keeper, 2s).empty(), "a later attempt succeeds");
+    }
+    {
+        FakeWifiLink link; AndroidWifiKeeper keeper(link, plan); keeper.connected(60);
+        check(pass(link, keeper, 40s).empty() && !pass(link, keeper, 10s).empty() && link.disconnects == 0, "an expired lease gets time to renew");
+        pass(link, keeper, 30s);
+        check(link.disconnects == 1, "an unconfirmed address is given up");
+    }
+    {
+        FakeWifiLink link; AndroidWifiKeeper keeper(link, plan); keeper.connected(3600);
+        link.supplicant = false;
+        check(!keeper.check().empty() && link.supplicant_launches == 1, "a dead supplicant is restarted");
+        link.supplicant = false; pass(link, keeper, 6s);
+        check(link.supplicant_launches == 1, "supplicant restarts are paced");
+        check(pass(link, keeper, 10s).empty() && link.supplicant_launches == 2, "a restarted supplicant reconnects");
+        link.dhcp = false; pass(link, keeper, 2s);
+        check(link.dhcp && link.dhcp_launches == 1, "a dead DHCP client is restarted");
+        link.throws = true; check(keeper.check() == "helper timed out", "a failing helper is reported, not fatal");
+        link.throws = false; check(keeper.check().empty(), "a helper failure is transient");
+        link.address = false; check(!keeper.check().empty(), "a missing address is reported");
+    }
+    {
+        plan["dynamic"] = false;
+        FakeWifiLink link; link.dhcp = false; AndroidWifiKeeper keeper(link, plan); keeper.connected(0);
+        check(pass(link, keeper, 7200s).empty() && link.dhcp_launches == 0, "a static address needs no DHCP");
+    }
+}
 struct FakeSentinel final : AndroidSentinel {
     Phone& phone;
     AndroidDisplayIo io;
@@ -401,6 +473,7 @@ int main() {
             check(!android_wifi_lease_matches(plan, "renew\n" + fields, lease), "changed address rejected");
             plan["ip"] = "192.0.2.2"; plan["dns"] = "192.0.2.9";
             check(!android_wifi_lease_matches(plan, "renew\n" + fields, lease), "changed DNS rejected");
+            check_wifi_keeper();
         }
         for (const std::string mode : {"success", "prepare-failure", "start-failure", "display"}) {
             Fixture f; f.phone.wifi_enabled = true;
@@ -552,6 +625,11 @@ int main() {
             Fixture f; auto api = f.api();
             auto lease = f.service->acquire("vm-a", "Windows");
             check(lease->held(), "fresh lease held");
+            f.sentinels[0]->push("wifi Wi-Fi is not connected");
+            f.sentinels[0]->push("progress vm-exited");
+            const auto seen = std::chrono::steady_clock::now() + 5s;
+            while (api.read(admin)["progress"] != "vm-exited") { check(std::chrono::steady_clock::now() < seen, "timeout"); std::this_thread::sleep_for(1ms); }
+            check(lease->held() && api.read(admin)["state"] == "stopped", "losing Wi-Fi keeps the session");
             f.sentinels[0]->push("progress volume-combo");
             f.wait_state(api, "restoring");
             check(!lease->held(), "a rescue ends the lease before Android is back");

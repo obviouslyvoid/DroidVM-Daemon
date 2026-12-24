@@ -100,6 +100,7 @@ struct AndroidDisplayIo {
     std::function<AndroidRescueStatus()> rescue_status;
     std::function<std::unique_ptr<AndroidWatchdog>()> open_watchdog;
     std::function<std::unique_ptr<AndroidSentinel>(const AndroidDisplayPlan&)> spawn_sentinel;
+    std::function<void(const std::string&)> log; // optional
 };
 // Real Android/Linux implementation. executable is re-exec'd as the sentinel.
 AndroidDisplayIo android_display_real_io(std::string executable, std::string lock_directory);
