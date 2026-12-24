@@ -18,7 +18,7 @@ int main() {
     const auto root = fs::temp_directory_path() / ("droidvm-host-" + droidvm::random_id(true));
     try {
         fs::create_directories(root);
-        const auto read = [&] { return droidvm::vm::probe_host_devices(root.string(), (root / "dev").string(), (root / "hal").string()); };
+        const auto read = [&] { return droidvm::vm::probe_host_devices(root.string(), (root / "dev").string(), (root / "hal").string(), (root / "gpu_model").string()); };
         auto facts = read();
         require(facts.kvm == false && facts.turnip == false && facts.system_vulkan == false);
         touch(root / "dev/kvm"); touch(root / "dev/kgsl-3d0");
@@ -37,6 +37,23 @@ int main() {
         require(!observed["systemBlit"].isMember("private") && !observed["devices"].isMember("system_vulkan_hal"));
         const auto unknown = droidvm::web::host_device_catalog({}, droidvm::wire::parse(R"({"state":"unknown","missingExtensions":null,"checkedAtMs":1})"));
         require(unknown["devices"]["kvm"].isNull() && unknown["systemBlit"]["missingExtensions"].isNull());
+        require(facts.radv_xclipse == false);
+        touch(root / "usr/lib/vulkan.radeon.so");
+        for (const auto& [model, usable] : {std::pair{"Samsung Xclipse 940", true}, {"Samsung Xclipse 530", true},
+                 {"Samsung Xclipse 910", false}, {"Samsung Xclipse 9400", false}, {"something else", true}}) {
+            std::ofstream(root / "gpu_model") << model << '\n';
+            require(read().radv_xclipse == usable);
+        }
+        fs::remove(root / "gpu_model");
+        require(read().radv_xclipse == true);
+        droidvm::vm::HostDeviceFacts gpu;
+        gpu.radv_xclipse = true;
+        const auto offered = [&] {
+            return droidvm::web::host_device_catalog(gpu, droidvm::wire::parse(R"({"state":"unknown","missingExtensions":null,"checkedAtMs":1})"))["devices"]["radvXclipse"];
+        };
+        require(offered().asBool());
+        gpu.sgpu = false;
+        require(!offered().asBool() && !offered().isNull());
         bool rejected = false;
         try { (void)droidvm::web::host_device_catalog(facts, droidvm::wire::parse(R"({"state":"known","missingExtensions":null,"checkedAtMs":1})")); }
         catch (const droidvm::ServiceError&) { rejected = true; }

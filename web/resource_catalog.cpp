@@ -20,6 +20,7 @@ Json::Value host_device_catalog(const vm::HostDeviceFacts& facts, const Json::Va
     result["devices"]["geniezone"] = flag(facts.geniezone);
     result["devices"]["kgsl"] = flag(facts.kgsl);
     result["devices"]["turnip"] = flag(facts.turnip);
+    result["devices"]["radvXclipse"] = facts.sgpu == false ? Json::Value(false) : flag(facts.radv_xclipse);
     result["devices"]["systemVulkan"] = flag(facts.system_vulkan);
     if (!system_blit.isObject() || !system_blit["state"].isString())
         throw ServiceError(ErrorCode::unavailable, "Invalid host graphics observation");
