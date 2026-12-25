@@ -28,18 +28,17 @@ void qemu_uefi_on_gunyah() {
     Json::Value config;
     config["id"] = random_id(true); config["name"] = "qemu-uefi-contract";
     vm::HostFacts host; host.has_gunyah = true;
+    // The caller resolves the boot plan from the config; the command only sees the plan.
+    vm::BootPlan uefi; uefi.uefi = true;
+    vm::BootPlan kernel; kernel.kernel = "/kernel";
     bool refused = false;
-    try { (void)vm::qemu_command(config, {}, {}, host); }
+    try { (void)vm::qemu_command(config, {}, uefi, host); }
     catch (const std::runtime_error& error) { refused = std::string(error.what()).find("crosvm") != std::string::npos; }
     check(refused, "UEFI on QEMU with Gunyah ends in a black screen and is refused");
-    config["boot"]["protocol"] = "linux";
-    config["boot"]["linux"]["source"] = "manual";
-    config["boot"]["linux"]["kernel"] = "/kernel";
-    const auto linux_boot = vm::qemu_command(config, {}, {}, host);
+    const auto linux_boot = vm::qemu_command(config, {}, kernel, host);
     check(std::count(linux_boot.argv.begin(), linux_boot.argv.end(), "-kernel") == 1, "a Linux kernel still starts there");
-    config.removeMember("boot");
     host.has_gunyah = false; host.has_kvm = true;
-    const auto kvm = vm::qemu_command(config, {}, {}, host);
+    const auto kvm = vm::qemu_command(config, {}, uefi, host);
     check(std::count(kvm.argv.begin(), kvm.argv.end(), "-bios") + std::count(kvm.argv.begin(), kvm.argv.end(), "-drive") > 0, "KVM keeps UEFI");
 }
 void vnc_launch_metadata() {
