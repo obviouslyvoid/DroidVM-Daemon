@@ -180,6 +180,10 @@ struct Builder {
     void input() {
         if (!any_screen()) return;
         add({"-device", std::string("virtio-multitouch-pci,") + pci, "-device", std::string("virtio-keyboard-pci,") + pci});
+        // VNC's pointer needs a tablet or a mouse; usb() adds one only to a USB controller.
+        for (const auto* device : peripherals())
+            if (java_enum(*device, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB") return;
+        add({"-device", std::string("virtio-tablet-pci,") + pci});
     }
     void usb() {
         size_t index = 0;

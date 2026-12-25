@@ -844,7 +844,11 @@ Json::Value RequestDispatcher::execute_vm(const CallContext& caller, const std::
                     ? std::optional(request["clear_logs_before_start"].asBool()) : std::nullopt);
                 const auto entry = legacy_id(request, "boot_entry");
                 done = target->start(entry.empty() ? std::nullopt : std::optional(entry), {}, clear_logs);
-                if (!done) { result["message"] = "failed to start VM"; return result; }
+                if (!done) {
+                    const auto reason = target->start_refusal();
+                    result["message"] = reason.empty() ? "failed to start VM" : "Cannot start VM: " + reason;
+                    return result;
+                }
             } else if (command == "vm_control") {
                 const auto cmd = legacy_id(request, "cmd");
                 if (cmd.empty()) { result["message"] = "missing cmd"; return result; }
@@ -1156,7 +1160,8 @@ Json::Value RequestDispatcher::execute(ClientSession& session, const std::string
             TaskRef ref{string_field(request, "epoch"), string_field(request, "task_id")};
             const auto task = command == "task_get" ? tasks_.get(caller, ref) : tasks_.cancel(caller, ref);
             result["task"] = task_summary(task);
-            if (task.state == TaskState::succeeded) result["task"]["result"] = task.result;
+            if (task.state == TaskState::succeeded || (task.result_available && !task.result.isNull()))
+                result["task"]["result"] = task.result;
         } else if (command == "task_snapshot") {
             return snapshot_json(tasks_.snapshot(caller, size_field(request, "max_bytes", 256u << 10)));
         } else if (command == "network_config_document") {

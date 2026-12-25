@@ -478,6 +478,44 @@ ErrorCode map_error_code(const ProcessOutcome& outcome) {
     return ErrorCode::internal;
 }
 
+std::string detect_ntfs_refused_code(const ProcessOutcome& outcome) {
+    if (outcome.worker_error_code == "ntfs_hibernated" ||
+        outcome.worker_error_code == "ntfs_journal_open") {
+        return outcome.worker_error_code;
+    }
+    const std::string& err = outcome.stderr_text;
+    if (err.find("ntfs_hibernated:") != std::string::npos ||
+        err.find("hiberfil.sys is active") != std::string::npos) {
+        return "ntfs_hibernated";
+    }
+    if (err.find("ntfs_journal_open:") != std::string::npos ||
+        err.find("its NTFS journal ($LogFile) is unclean") != std::string::npos) {
+        return "ntfs_journal_open";
+    }
+    return {};
+}
+
+TaskCompletion wintool_failure(
+    const ProcessOutcome& outcome,
+    const std::string& fallback,
+    const std::string& action,
+    const std::string& disk_id
+) {
+    const auto msg = trim_error(outcome, fallback);
+    const auto ntfs_code = detect_ntfs_refused_code(outcome);
+    if (!ntfs_code.empty()) {
+        Json::Value result(Json::objectValue);
+        result["action"] = action;
+        if (!disk_id.empty()) result["diskId"] = disk_id;
+        result["message"] = msg;
+        Json::Value payload(Json::objectValue);
+        payload["errorCode"] = ntfs_code;
+        result["payload"] = std::move(payload);
+        return TaskCompletion::failure(map_error_code(outcome), msg, std::move(result));
+    }
+    return TaskCompletion::failure(map_error_code(outcome), msg);
+}
+
 std::string optimized_sdcard_path(const std::string& path, bool optimize) {
     if (!optimize) return path;
     constexpr std::string_view emulated = "/storage/emulated/";
@@ -489,10 +527,15 @@ std::string optimized_sdcard_path(const std::string& path, bool optimize) {
 
 // wintool never creates the output folder, and the App's default one is missing on a new phone.
 // Go through the logical path so that shared storage assigns the owner and label.
-std::optional<TaskCompletion> prepare_output_folder(const std::string& output_path) {
+// An output that exists is refused before anything starts: it can be the disk of another VM, as the
+// App proposes the same name every time.
+std::optional<TaskCompletion> prepare_output(const std::string& output_path) {
+    std::error_code ec;
+    if (std::filesystem::symlink_status(output_path, ec).type() != std::filesystem::file_type::not_found)
+        return TaskCompletion::failure(ErrorCode::conflict, "Output already exists: " + output_path);
+    ec.clear();
     const auto folder = std::filesystem::path(output_path).parent_path();
     if (folder.empty()) return std::nullopt;
-    std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (!ec) return std::nullopt;
     return TaskCompletion::failure(ErrorCode::unavailable,
@@ -2107,8 +2150,10 @@ TaskCompletion WindowsOperationService::execute(
         if (ec) {
             return TaskCompletion::failure(ErrorCode::unavailable, "Failed to create UUP cache directory: " + ec.message());
         }
-        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
+        if (auto refused = prepare_output(output_path)) return std::move(*refused);
 
+        // wintool writes to a temporary name and never replaces a file, so nothing of ours is at the
+        // output after it was cancelled.
         if (output_kind == "iso" || output_kind == "wim" || output_kind == "esd") {
             std::vector<std::string> args{
                 "uup", "build",
@@ -2132,10 +2177,7 @@ TaskCompletion WindowsOperationService::execute(
             }
             control.progress({"uup_" + output_kind, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
-            if (outcome.cancelled) {
-                unlink(io_output_path.c_str());
-                return TaskCompletion::cancelled();
-            }
+            if (outcome.cancelled) return TaskCompletion::cancelled();
             if (outcome.exit_code != 0) {
                 const auto err = trim_error(outcome, "Failed to export Windows " + output_kind + " from UUP");
                 if (err.find("unknown") != std::string::npos || err.find("usage") != std::string::npos) {
@@ -2197,7 +2239,7 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"uup_build", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, true, control, *stopping_);
         if (outcome.cancelled) {
-            unlink(build_target.c_str());
+            if (needs_convert) unlink(build_target.c_str());
             return TaskCompletion::cancelled();
         }
         if (outcome.exit_code != 0) {
@@ -2230,7 +2272,7 @@ TaskCompletion WindowsOperationService::execute(
         const auto io_output_path = opt_path(output_path);
         const auto io_source_path = opt_path(request["sourcePath"].asString());
         const auto fmt = request["format"].asString();
-        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
+        if (auto refused = prepare_output(output_path)) return std::move(*refused);
         if (fmt == "wim" || fmt == "esd" || fmt == "iso") {
             std::vector<std::string> args{
                 "build",
@@ -2241,10 +2283,7 @@ TaskCompletion WindowsOperationService::execute(
             };
             control.progress({"export_" + fmt, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
-            if (outcome.cancelled) {
-                unlink(io_output_path.c_str());
-                return TaskCompletion::cancelled();
-            }
+            if (outcome.cancelled) return TaskCompletion::cancelled();
             if (outcome.exit_code != 0) {
                 const auto err = trim_error(outcome, "Failed to export " + fmt + " image");
                 if (err.find("unknown") != std::string::npos || err.find("usage") != std::string::npos) {
@@ -2290,7 +2329,7 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"build_disk", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, true, control, *stopping_);
         if (outcome.cancelled) {
-            unlink(build_target.c_str());
+            if (needs_convert) unlink(build_target.c_str());
             return TaskCompletion::cancelled();
         }
         if (outcome.exit_code != 0) {
@@ -3073,6 +3112,8 @@ TaskCompletion WindowsOperationService::execute(
     } else if (action == "disk-fs-rename") {
         args = {"fs", "mv", binding.path, request["partition"].asString(),
                 request["path"].asString(), request["newPath"].asString()};
+    } else if (action == "disk-fs-clear-dirty") {
+        args = {"fs", "clear-dirty", binding.path, request["partition"].asString()};
     } else {
         return TaskCompletion::failure(ErrorCode::invalid_argument, "Unsupported Windows operation");
     }
@@ -3081,7 +3122,7 @@ TaskCompletion WindowsOperationService::execute(
     const auto outcome = run_wintool(tool, args, false, control, *stopping_);
     if (outcome.cancelled) return TaskCompletion::cancelled();
     if (outcome.exit_code != 0) {
-        return TaskCompletion::failure(map_error_code(outcome), trim_error(outcome, "wintool " + action + " failed"));
+        return wintool_failure(outcome, "wintool " + action + " failed", action, disk_id);
     }
 
     Json::Value result(Json::objectValue);

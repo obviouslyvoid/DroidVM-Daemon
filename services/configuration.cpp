@@ -81,7 +81,9 @@ ConfigurationService::ConfigurationService(int directory, uid_t owner, std::shar
             const auto service = disks.lock();
             if (!service) throw std::runtime_error("Disk configuration owner is unavailable");
             const CallContext internal{"vm-image-validation", true, true, true};
-            const auto parents = config::disk_start_parents(vm, service->snapshot(internal)->document);
+            const auto registry = service->snapshot(internal);
+            config::refuse_snapshots_for_writing(vm, registry->document, lease);
+            const auto parents = config::disk_start_parents(vm, registry->document);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             vm::RuntimeContext::DiskImages images;
             for (const auto& [path, parent] : parents) {

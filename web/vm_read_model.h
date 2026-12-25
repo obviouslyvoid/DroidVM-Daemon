@@ -14,7 +14,7 @@ using VmCurrentObservation = std::function<bool(const std::string& id, const std
 using VmUsageLookup = std::function<Json::Value(int64_t pid)>;
 Json::Value vm_snapshot(const Json::Value& inventory, const VmConfigSnapshot* configuration = nullptr,
     VmLeaseLookup leases = {}, VmCurrentObservation current = {}, VmUsageLookup usage = {});
-// /proc counters: CPU time and IO summed over the process tree, RSS of the
-// main process (device processes map the same guest memory).
+// /proc counters: CPU time and IO summed over the process tree, RSS of its
+// largest process (device processes map the same guest memory).
 Json::Value vm_process_usage(int64_t pid);
 }

@@ -3,6 +3,7 @@
 #include "agent/plan.h"
 #include "common/identity.h"
 #include "services/configuration.h"
+#include "services/peripheral_foreground.h"
 #include "services/vm.h"
 #include <atomic>
 #include <filesystem>
@@ -25,6 +26,18 @@ struct Fixture {
     }
     ~Fixture() { std::error_code error; std::filesystem::remove_all(directory, error); }
 };
+void foreground_stop_output() {
+    const ForegroundRequest stop;
+    check(foreground_accepted(stop, 0, "Stopping service: Intent { }"), "stop accepted");
+    check(foreground_accepted(stop, 255, "Service stopped"), "Android 17 stops it and exits with 255");
+    check(foreground_accepted(stop, 255, "Service not stopped: was not running."), "already stopped");
+    check(foreground_accepted(stop, 255, "Service not stopped: Unable to find service"), "no such service");
+    check(!foreground_accepted(stop, 255, "Error: Permission denied"), "a refused stop is repeated");
+    ForegroundRequest start;
+    start.types = foreground_type_camera;
+    check(!foreground_accepted(start, 255, "Service stopped") && !foreground_accepted(start, 0, "Error: not found"),
+        "a start is not a stop");
+}
 Json::Value rescue(const std::string& name = "agent-managed-contract") {
     return agent::build_rescue_vm({random_id(true), name, "/builtin/kernel", "/builtin/initrd", "/registered/disk"});
 }
@@ -238,5 +251,6 @@ int main() {
         {"managed_orphan_recovery", orphan_recovery_preserves_live_owners},
         {"managed_cleanup_failure_retention", failed_stopped_admission_keeps_registration},
         {"managed_reservation_outlives_coordinator", reservation_release_after_coordinator_teardown},
-        {"managed_service_lifetime", handles_reject_destroyed_service}});
+        {"managed_service_lifetime", handles_reject_destroyed_service},
+        {"foreground_stop_output", foreground_stop_output}});
 }

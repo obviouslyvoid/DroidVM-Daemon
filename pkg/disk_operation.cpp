@@ -926,8 +926,10 @@ TaskCompletion DiskOperationService::Operation::merge(TaskControl& control) {
     const auto vms = configuration.vms().snapshot(internal);
     const auto disks = configuration.disks()->snapshot(internal);
     auto merged = merged_disks(disks->document, disk_id_, parent.id);
+    // Reattach before moving merged: argument evaluation order is unspecified.
+    auto slots = config::reattach_disk_slots(vms->document, disks->document, merged);
     configuration.replace_vm_disks(internal, vms->revision, disks->revision,
-        config::reattach_disk_slots(vms->document, disks->document, merged), std::move(merged), reservation_);
+        std::move(slots), std::move(merged), reservation_);
     fault("registered");
     record["phase"] = "unlinking";
     owner_.put_record(record);
@@ -959,8 +961,10 @@ TaskCompletion DiskOperationService::Operation::remove(TaskControl& control) {
     const auto disks = configuration.disks()->snapshot(internal);
     auto removed = removed_disks(disks->document, ids);
     try {
+        // Reattach before moving removed: argument evaluation order is unspecified.
+        auto slots = config::reattach_disk_slots(vms->document, disks->document, removed);
         configuration.replace_vm_disks(internal, vms->revision, disks->revision,
-            config::reattach_disk_slots(vms->document, disks->document, removed), std::move(removed), reservation_);
+            std::move(slots), std::move(removed), reservation_);
     } catch (const ServiceError& error) {
         if (error.code() == ErrorCode::commit_uncertain || error.code() == ErrorCode::internal) throw;
         owner_.drop_record(id_); // Definitely rejected: nothing changed.
@@ -992,8 +996,10 @@ void DiskOperationService::Operation::register_new() {
     if (!new_parent_.empty()) row["parent"] = new_parent_;
     document["disks"].append(std::move(row));
     // A new overlay turns its backing into a base: its slots follow or turn read-only.
+    // Reattach before moving document: argument evaluation order is unspecified.
+    auto slots = config::reattach_disk_slots(vms->document, disks->document, document, follow_);
     configuration.replace_vm_disks(internal, vms->revision, disks->revision,
-        config::reattach_disk_slots(vms->document, disks->document, document, follow_), std::move(document), reservation_);
+        std::move(slots), std::move(document), reservation_);
 }
 void DiskOperationService::Operation::finish_flatten() {
     auto& configuration = *owner_.context_.configuration;
@@ -1102,8 +1108,10 @@ bool DiskOperationService::replay_merge(const Json::Value& record) {
             const auto reservation = configuration.reserve_disks(disks->revision, exclusive, {});
             const auto vms = configuration.vms().snapshot(internal);
             auto merged = merged_disks(disks->document, overlay, parent);
+            // Reattach before moving merged: argument evaluation order is unspecified.
+            auto slots = config::reattach_disk_slots(vms->document, disks->document, merged);
             configuration.replace_vm_disks(internal, vms->revision, disks->revision,
-                config::reattach_disk_slots(vms->document, disks->document, merged), std::move(merged), reservation);
+                std::move(slots), std::move(merged), reservation);
         }
     }
     for (const auto& row : configuration.disks()->snapshot(internal)->document["disks"])
@@ -1124,8 +1132,10 @@ bool DiskOperationService::replay_delete(const Json::Value& record) {
             const auto reservation = configuration.reserve_disks(disks->revision, ids, {});
             const auto vms = configuration.vms().snapshot(internal);
             auto removed = removed_disks(disks->document, ids);
+            // Reattach before moving removed: argument evaluation order is unspecified.
+            auto slots = config::reattach_disk_slots(vms->document, disks->document, removed);
             configuration.replace_vm_disks(internal, vms->revision, disks->revision,
-                config::reattach_disk_slots(vms->document, disks->document, removed), std::move(removed), reservation);
+                std::move(slots), std::move(removed), reservation);
         }
     }
     if (!record["delete_files"].asBool()) return true;

@@ -3,6 +3,7 @@
 #include "common/pipe_write.h"
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -11,6 +12,7 @@
 #include <system_error>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thread>
 
 namespace droidvm {
 namespace {
@@ -124,6 +126,23 @@ int Child::stop(std::chrono::milliseconds grace) {
     reap();
     input_ = Fd();
     return *exit_;
+}
+void Child::kill_after(std::chrono::milliseconds grace, std::function<void()> on_kill, int signal) const {
+    if (reaped_) return;
+    // A pidfd of its own: it never names another process, even once this one is reaped.
+    Fd process(fcntl(process_.get(), F_DUPFD_CLOEXEC, 3));
+    if (process.get() < 0) fail("duplicate child pidfd");
+    std::thread([process = std::move(process), deadline = std::chrono::steady_clock::now() + grace, on_kill = std::move(on_kill), signal] {
+        pollfd descriptor{process.get(), POLLIN, 0};
+        for (;;) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            const int ready = poll(&descriptor, 1, static_cast<int>(std::clamp<int64_t>(remaining, 0, INT_MAX)));
+            if (ready > 0) return; // it ended by itself
+            if (ready == 0) break;
+            if (errno != EINTR) return;
+        }
+        if (syscall(SYS_pidfd_send_signal, process.get(), signal, nullptr, 0) == 0 && on_kill) on_kill();
+    }).detach();
 }
 ChildOutput Child::communicate(std::string_view input, std::chrono::milliseconds timeout, size_t capture_bytes,
                                std::function<bool()> cancelled, std::function<void(std::string_view)> on_output) {

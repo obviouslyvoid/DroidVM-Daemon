@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <signal.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -224,6 +225,34 @@ void owned_group_and_raii() {
     } while (!stopped && std::chrono::steady_clock::now() < deadline);
     check(stopped, "same-group descendant stopped before ownership released");
 }
+void kill_after_grace() {
+    Child stuck(helper("sleep")); ready(stuck);
+    auto killed = std::make_shared<std::promise<void>>();
+    auto reported = killed->get_future();
+    const auto started = std::chrono::steady_clock::now();
+    stuck.kill_after(100ms, [killed] { killed->set_value(); });
+    check(std::chrono::steady_clock::now() - started < 90ms, "arming the deadline does not wait for it");
+    check(reported.wait_for(5s) == std::future_status::ready, "kill of a stuck child is reported");
+    check(std::chrono::steady_clock::now() - started >= 100ms, "a stuck child keeps its whole grace period");
+    check(stuck.communicate({}, 2s).exit_code == -SIGKILL, "stuck child is killed after the grace period");
+
+    Child asked(helper("sleep")); ready(asked);
+    asked.kill_after(100ms, {}, SIGTERM);
+    check(asked.communicate({}, 5s).exit_code == -SIGTERM, "a host that SIGKILL can hang gets the milder signal");
+
+    auto called = std::make_shared<std::atomic<bool>>(false);
+    std::weak_ptr<std::atomic<bool>> watcher = called;
+    {
+        Child quick(helper("exit"));
+        quick.kill_after(60s, [called] { *called = true; });
+        check(quick.communicate({}, 5s).exit_code == 17, "a child that ends in time keeps its own exit code");
+    }
+    check(!*called, "a child that ends in time is not reported as killed");
+    called.reset();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!watcher.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(watcher.expired(), "the watcher ends with the child, long before its deadline");
+}
 void threaded_spawns() {
     const auto before = descriptors().size();
     std::atomic<bool> passed{true};
@@ -348,6 +377,7 @@ int main(int argc, char** argv) {
         {"signals_deadlines_cancellation", signals_timeout_and_cancellation},
         {"bounded_concurrent_io_sigpipe", bounded_io_and_sigpipe},
         {"owned_group_orphan_raii", owned_group_and_raii},
+        {"kill_after_grace", kill_after_grace},
         {"six_threads_sixty_spawns", threaded_spawns},
         {"gated_failures_never_exec", gated_spawn_failure},
         {"persistent_helper_owner_sigkill", persistent_helper_crashes},

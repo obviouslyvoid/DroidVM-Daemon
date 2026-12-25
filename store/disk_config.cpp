@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "disk_config.h"
 #include "network_config.h"
+#include "vm_config.h"
+#include <unistd.h>
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -98,6 +101,18 @@ std::map<std::string, std::optional<std::string>> disk_start_parents(const Json:
         parent_path = by_id.at(uuid(id));
     }
     return result;
+}
+void refuse_snapshots_for_writing(const Json::Value& vm, const Json::Value& registry, const DiskFileLeases::Lease& lease) {
+    if (java_enum(vm, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "QEMU") return;
+    for (const auto& file : disk_start_files(vm, registry)) {
+        if (!file.write) continue;
+        unsigned char header[64]; // nb_snapshots is the big-endian word at 60.
+        if (pread(lease.read_fd(file.path), header, sizeof(header), 0) != sizeof(header)
+                || memcmp(header, "QFI\xfb", 4) != 0) continue;
+        if (header[60] | header[61] | header[62] | header[63])
+            throw std::runtime_error(file.path + " contains QCOW2 internal snapshots. Delete them (disk page, Snapshots) "
+                "or attach the disk read-only, then start the VM again");
+    }
 }
 namespace {
 struct Registry {

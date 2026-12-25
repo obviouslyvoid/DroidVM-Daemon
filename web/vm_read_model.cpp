@@ -71,7 +71,7 @@ Json::Value vm_process_usage(int64_t pid) {
         }
         closedir(directory);
     }
-    uint64_t ticks = 0, read = 0, write = 0;
+    uint64_t ticks = 0, read = 0, write = 0, resident = 0;
     std::vector<std::string> pending{root};
     std::set<std::string> seen;
     while (!pending.empty() && seen.size() < 4096) {
@@ -82,10 +82,13 @@ Json::Value vm_process_usage(int64_t pid) {
         ticks += stat->ticks;
         const auto [r, w] = process_io(current);
         read += r; write += w;
+        // The process holding the guest's memory. Under AVF that is a descendant of the
+        // launcher; a sum would count memory the VMM shares with its helpers several times.
+        uint64_t pages = 0, own = 0;
+        { std::ifstream statm("/proc/" + current + "/statm"); statm >> pages >> own; }
+        resident = std::max(resident, own);
         for (const auto& child : children[std::stoll(current)]) pending.push_back(child);
     }
-    uint64_t pages = 0, resident = 0;
-    { std::ifstream statm("/proc/" + root + "/statm"); statm >> pages >> resident; }
     const auto hz = sysconf(_SC_CLK_TCK);
     const auto page = sysconf(_SC_PAGESIZE);
     timespec now{};

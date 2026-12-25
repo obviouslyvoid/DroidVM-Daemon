@@ -133,6 +133,33 @@ int main() {
         assert(view.result["outputPath"] == (tmp / "win11.qcow2").string());
     }
 
+    // 3-. An output that exists may be somebody's disk: refused, and left as it is
+    for (const auto* action : {"build-disk", "uup-build"})
+        for (const auto* kind : {"qcow2", "vhdx", "iso"}) {
+            auto kept_ctx = ctx;
+            kept_ctx.cache_dir = (tmp / "uup-cache").string();
+            pkg::WindowsOperationService kept_service(kept_ctx);
+            const auto existing = tmp / "existing.img";
+            { std::ofstream f(existing); f << "precious"; }
+            Json::Value req(Json::objectValue);
+            req["action"] = action;
+            req["sourcePath"] = "/tmp/win11.iso";
+            req["index"] = 1;
+            req["architecture"] = "arm64";
+            req["language"] = "en-US";
+            req["edition"] = "Professional";
+            req["format"] = req["outputKind"] = kind;
+            req["sizeMib"] = 32768;
+            req["outputPath"] = existing.string();
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:existing", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return kept_service.execute(admin, req, ctl); });
+            const auto view = wait_done(tasks, admin, ref);
+            assert(view.state == TaskState::failed);
+            assert(view.error == ErrorCode::conflict);
+            std::ifstream f(existing);
+            assert(std::string(std::istreambuf_iterator<char>(f), {}) == "precious");
+        }
+
     // 3a. A missing output folder is created before wintool runs; one that cannot be is reported
     for (const auto* action : {"build-disk", "uup-build"}) {
         auto folder_ctx = ctx;
@@ -218,8 +245,9 @@ int main() {
             assert(snap->document["disks"][0]["name"].asString() == "win11.qcow2");
         }
 
-        // Rebuilding to canonical path reuses existing diskId without duplicating
+        // Building a deleted disk again, by its canonical path, reuses its diskId without duplicating
         {
+            fs::remove(real_disks / "win11.qcow2");
             Json::Value req(Json::objectValue);
             req["action"] = "build-disk";
             req["sourcePath"] = "/tmp/win11.iso";

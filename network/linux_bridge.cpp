@@ -27,6 +27,14 @@ L2Uplink l2_uplink(const Json::Value& config) {
     // cannot be enslaved (Wi-Fi STA / non-Ethernet).
     return {*uplink, config::boolean(l2, "pseudo_bridge", true) || snapshot.assume_dont_bridge(*uplink)};
 }
+// What the configured uplink resolves to now, only if that device is up: moving
+// between two disconnected devices would restart the forwarder for nothing.
+std::optional<std::string> live_uplink(const Json::Value& config) {
+    const auto snapshot = UplinkSnapshot::scan();
+    const auto name = snapshot.resolve(config::string(config::member(config, "l2"), "uplink"));
+    if (name) for (const auto& row : snapshot.interfaces()) if (row.name == *name && row.up) return name;
+    return {};
+}
 // Per-network veth names keep pbridge instances sharing an uplink apart.
 std::string pbridge_port(const Json::Value& config, const char* suffix) {
     return config::string(config, "bridge_name").substr(0, 12) + suffix;
@@ -113,6 +121,12 @@ void LinuxBridge::refresh() {
         if (!pseudo_ && !resources_.ports.attached(firewall_owner_)) {
             resources_.ports.release(firewall_owner_);
             resources_.ports.attach(firewall_owner_, l2_uplink(config_).name, config::string(config_, "bridge_name"));
+        }
+        // "WiFi" can mean another device than at start: the network may have come up before it was connected.
+        if (pseudo_) if (const auto uplink = live_uplink(config_); uplink && *uplink != uplink_) {
+            pbridge_.stop();
+            resources_.pbridge.release(firewall_owner_); pbridge_registered_ = false;
+            uplink_ = *uplink; start_pbridge();
         }
         resources_.firewall.refresh(); return;
     }

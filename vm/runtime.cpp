@@ -36,10 +36,12 @@
 #include <set>
 #include <sched.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -72,6 +74,24 @@ bool needs_avf_root_staging(const std::string& path) {
         if (path.rfind(prefix, 0) == 0) return true;
     }
     return false;
+}
+// Whether `vm run` takes --cpu-topology cpu_count=N. Its help omits the value, so ask the argument
+// parser: it exits 2 for a value it rejects, and otherwise goes on to --help and exits 0. Without
+// --help it would connect to virtmgr, which crashes in the daemon's domain and leaves `vm` waiting.
+bool avf_accepts_cpu_count(const char* vm_binary) {
+    std::array<const char*, 6> argv{vm_binary, "run", "--cpu-topology", "cpu_count=2", "--help", nullptr};
+    posix_spawn_file_actions_t files;
+    if (posix_spawn_file_actions_init(&files) != 0) return false;
+    pid_t pid = -1;
+    const bool started = posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0) == 0
+        && posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0) == 0
+        && posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0) == 0
+        && posix_spawn(&pid, vm_binary, &files, nullptr, const_cast<char* const*>(argv.data()), environ) == 0;
+    posix_spawn_file_actions_destroy(&files);
+    if (!started) return false;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 bool is_avf_fuse_storage(const std::string& path) {
     static constexpr const char* prefixes[] = {
@@ -640,7 +660,11 @@ bool VmRuntime::start_locked(bool relaunch, bool clear_logs) {
         cleanup_taps();
         cleanup_backend();
         release_disks();
-        { std::lock_guard state(state_mutex_); worker_ = false; }
+        {
+            std::lock_guard state(state_mutex_);
+            worker_ = false;
+            if (!context_.private_console) start_refusal_ = error.what();
+        }
         set_state(State::stopped);
         return false;
     }
@@ -679,8 +703,14 @@ bool VmRuntime::setup_taps() {
             created.emplace_back(network, nic, tap);
         }
     } catch (const std::exception& error) {
-        if (auto* stdio = log("stdio")) stdio->append(std::string("network setup failed: ") + error.what() + "\n");
-        { std::lock_guard lock(state_mutex_); nic_transports_.clear(); }
+        const auto reason = std::string("network setup failed: ") + error.what();
+        context_.warn("Cannot start VM " + config::string(config, "name") + ": " + reason);
+        if (auto* stdio = log("stdio")) stdio->append(reason + "\n");
+        {
+            std::lock_guard lock(state_mutex_);
+            nic_transports_.clear();
+            if (!context_.private_console) start_refusal_ = reason;
+        }
         for (const auto& [network, nic, tap] : created) try { context_.detach_nic(network, nic, tap); } catch (const std::exception&) {}
         return false;
     }
@@ -1053,8 +1083,7 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         host.crosvm_motion_magnetometer = supported("magnetometer");
         host.crosvm_virtio_mmio_snd = supported("--virtio-mmio-snd");
         host.crosvm_virtio_mmio_media = supported("--virtio-mmio-media");
-        // The --serial synopsis: "...,[hardware=HW,name=NAME,num=NUM,...".
-        host.crosvm_serial_name = supported("hardware=HW,name=NAME");
+        host.crosvm_serial_name = supported(crosvm_serial_name_help);
         host.crosvm_input_vibrator = supported("vibrator");
         host.crosvm_mbi_spis = supported("--mbi-spis");
         host.crosvm_virtio_mmio_console = supported("--virtio-mmio-console");
@@ -1337,6 +1366,7 @@ bool VmRuntime::launch_avf(const Json::Value& config, const BootPlan& plan, std:
     run.stage_dir = stage_dir;
     run.hypervisor_version = read_android_property("ro.boot.hypervisor.version");
     run.root_mode = root_mode;
+    if (command::integer(config, "cpu_count", 1) > 1) run.cpu_count_topology = avf_accepts_cpu_count(vm_binary);
 
     try {
         if (plan.uefi) {
@@ -1603,7 +1633,8 @@ void VmRuntime::finish_stopped(int code) {
     finish_stopped_locked(code);
 }
 void VmRuntime::finish_stopped_locked(int code) {
-    exit_code_ = code;
+    // A start that the user stopped before there was a VMM has not failed.
+    exit_code_ = stopped_by_user_ ? 0 : code;
     cleanup_taps();
     cleanup_backend();
     release_disks();
@@ -1624,6 +1655,17 @@ std::shared_ptr<config::DiskFileLeases::Lease> VmRuntime::private_disk_lease() c
 void VmRuntime::kill_process() {
     std::lock_guard lock(state_mutex_);
     if (process_) process_->signal(kill_hangs_host() ? SIGTERM : SIGKILL);
+}
+void VmRuntime::end_process() {
+    if (send_control("stop") != 0) { kill_process(); return; }
+    // An accepted request is no exit yet: crosvm can hang in its own teardown,
+    // which left the VM in "stopping" for good, with its disks and network held.
+    std::lock_guard lock(state_mutex_);
+    // Where SIGKILL can hang the host, it is asked again instead, as kill_process() does.
+    const bool ask = kill_hangs_host();
+    if (process_) process_->kill_after(15s, [warn = context_.warn, id = id_, ask] {
+        warn("VM " + id + ": the VMM accepted the stop but did not exit within 15 s; " + (ask ? "sent SIGTERM" : "killed"));
+    }, ask ? SIGTERM : SIGKILL);
 }
 // QemuBackendInstance.sendQMP: greeting, qmp_capabilities, one command.
 int VmRuntime::send_qmp(const std::string& command) {
@@ -1748,16 +1790,14 @@ bool VmRuntime::stop(std::optional<Observation> expected) {
     stopped_by_user_ = true;
     set_state(State::stopping);
     { std::lock_guard state(state_mutex_); if (!process_) return true; } // the worker observes stopped_by_user_
-    if (send_control("stop") == 0) return true;
-    kill_process();
+    end_process();
     return true;
 }
 bool VmRuntime::reboot(std::optional<Observation> expected) {
     std::lock_guard lock(lock_);
     if (reboot_requested_ || !claim_action(expected, {State::running})) return false;
     reboot_requested_ = true;
-    if (send_control("stop") == 0) return true;
-    kill_process();
+    end_process();
     return true;
 }
 bool VmRuntime::suspend(std::optional<Observation> expected) {
@@ -1768,6 +1808,14 @@ bool VmRuntime::resume(std::optional<Observation> expected) {
 }
 bool VmRuntime::control_transition(std::optional<Observation> expected, State from, State to, const std::string& command) {
     std::lock_guard lock(lock_);
+    {
+        // `vm run` has no such control: refuse before anything is sent, so the state stays certain.
+        std::lock_guard state(state_mutex_);
+        if (avf_) {
+            if (expected) throw ServiceError(ErrorCode::unavailable, "AVF VMs cannot be suspended or resumed");
+            return false;
+        }
+    }
     if (reboot_requested_ || !claim_action(expected, {from})) return false;
     if (send_control(command) != 0) {
         { std::lock_guard state(state_mutex_); control_uncertain_ = true; version_.changed(); }

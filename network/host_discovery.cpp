@@ -48,6 +48,12 @@ bool tether(const std::string& name) {
     for (const auto* prefix : {"ap", "swlan", "softap", "rndis", "usb", "bt-pan"}) if (name.starts_with(prefix)) return true;
     return false;
 }
+// Wi-Fi Direct and Wi-Fi Aware devices are wireless too, but never join the
+// access point: with Wi-Fi still down they must not be taken for the station.
+bool peer_to_peer(const std::string& name) {
+    for (const auto* prefix : {"p2p", "wifi-aware", "aware"}) if (name.starts_with(prefix)) return true;
+    return false;
+}
 bool softap_bridge(const std::string& name) { return name.starts_with("ap_br_"); }
 bool candidate(const HostInterface& iface) { return iface.name != "lo" && !iface.bridge && !iface.tun; }
 }
@@ -125,7 +131,7 @@ std::optional<std::string> UplinkSnapshot::resolve(const std::string& configured
     std::optional<std::string> fallback;
     for (const auto& row : interfaces_) {
         if (!candidate(row)) continue;
-        const bool matches = id == "wifi" ? row.wireless && row.leaf && !row.virtual_device && !tether(row.name) :
+        const bool matches = id == "wifi" ? row.wireless && row.leaf && !row.virtual_device && !tether(row.name) && !peer_to_peer(row.name) :
             id == "ethernet" ? row.real_l2() && !row.wireless && !tether(row.name) : tether(row.name);
         if (!matches) continue;
         if (row.up) return row.name;

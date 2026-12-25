@@ -82,9 +82,13 @@ std::vector<std::string> foreground_command(const ForegroundRequest& request, co
 }
 bool foreground_accepted(const ForegroundRequest& request, int exit_code, const std::string& output) {
     if (request.types == 0) {
-        // "Service not stopped: Unable to find service" is a service that is
-        // already gone, which is what was asked for.
-        return exit_code == 0 || output.find("Unable to find service") != std::string::npos;
+        // "Service not stopped: Unable to find service" (or "was not running" on
+        // Android 17) is a service that is already gone, which is what was asked for.
+        // Android 17 also exits with 255 after "Service stopped".
+        for (const char* gone : {"Unable to find service", "was not running", "Service stopped"}) {
+            if (output.find(gone) != std::string::npos) return true;
+        }
+        return exit_code == 0;
     }
     return exit_code == 0 && output.find("Error") == std::string::npos;
 }

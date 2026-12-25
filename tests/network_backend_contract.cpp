@@ -227,6 +227,11 @@ void uplink_snapshot_policy() {
     check(UplinkSnapshot::scan(root).resolve("WiFi") == "wlan0" && first.resolve("WiFi") == "wlan1", "fresh snapshot re-resolves changed host state");
     check(unlink((root + "/wlan0/uevent").c_str()) == 0, "simulate unplug during discovery");
     check(UplinkSnapshot::scan(root).resolve("WiFi") == "wlan1", "down wireless fallback remains when active interface disappears");
+    write_property("wlan1/operstate", "down");
+    device("p2p0", 11, 11, 1, "down", {"wireless", "phy80211"}, "wlan");
+    device("aware_data0", 12, 12, 1, "up", {"wireless"});
+    check(UplinkSnapshot::scan(root).resolve("WiFi") == "wlan1", "Wi-Fi Direct and Aware devices are never the Wi-Fi uplink");
+    check(UplinkSnapshot::scan(root).resolve("p2p0") == "p2p0", "a literally configured device is still honoured");
     write_property("eth1/operstate", "down");
     const auto ethernet = UplinkSnapshot::scan(root).resolve("Ethernet");
     check(ethernet == "eth0" || ethernet == "eth1", "unplugged physical ethernet remains fallback");
@@ -1248,6 +1253,11 @@ int main(int argc, char** argv) {
     if (argc == 5 && std::string_view(argv[1]) == "--firewall-crash") return firewall_crash_child(argv[2], std::string_view(argv[3]) == "6", argv[4]);
     if (argc == 4 && std::string_view(argv[1]) == "--forwarding-namespace") return forwarding_namespace_child(argv[2], argv[3]);
     if (getenv("DROIDVM_NETBOX_TEST")) return fake(argc, argv);
+    // Only what works on fixture files: safe on a host whose network must not be touched.
+    if (argc == 4 && std::string_view(argv[1]) == "--fixtures-only") {
+        executable = argv[2]; work = argv[3];
+        return run({{"host_address_filtering", host_address_filtering}, {"uplink_snapshot_policy", uplink_snapshot_policy}});
+    }
     if (argc == 5 && std::string_view(argv[1]) == "--tap-recovery-only") {
         executable = argv[2]; work = argv[3]; daemon_executable = argv[4];
         return run({{"tap_bridge_owner_recovery", tap_bridge_owner_recovery},

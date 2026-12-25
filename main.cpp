@@ -702,7 +702,7 @@ int main(int argc, char** argv) {
                         facts.crosvm_uvc_camera = droidvm::vm::crosvm_run_option_supported((data / "usr/bin/crosvm").string(),
                             (data / "usr/lib").string(), "--uvc-camera", cancelled);
                         facts.crosvm_serial_name = droidvm::vm::crosvm_run_option_supported((data / "usr/bin/crosvm").string(),
-                            (data / "usr/lib").string(), "hardware=HW,name=NAME", cancelled);
+                            (data / "usr/lib").string(), droidvm::vm::crosvm_serial_name_help, cancelled);
                         // Only a VM with a GNSS row on AUTO needs the answer; asked
                         // once and cached, so cheap after the first such VM.
                         if (facts.crosvm_serial_name) facts.host_gps_receiver = droidvm::vm::host_has_gps_receiver();

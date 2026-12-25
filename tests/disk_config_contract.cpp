@@ -149,6 +149,47 @@ void disk_start_chain_leases() {
     check(parents.size() == 2 && !parents.at("/first/disk.qcow2") &&
         parents.at("/second/disk.qcow2") == "/first/disk.qcow2", "expected headers cover leaf and root ancestor");
 }
+void disk_start_refuses_snapshots() {
+    Temporary temp;
+    std::string image(104, '\0');
+    image.replace(0, 4, "QFI\xfb");
+    temp.raw("base.qcow2", image);
+    auto registry = document();
+    for (int i = 0; i < 2; ++i) registry["disks"][i]["folder"] = temp.path;
+    registry["disks"][0]["name"] = "base.qcow2";
+    registry["disks"][1]["name"] = "leaf.qcow2";
+    Json::Value vm, slot;
+    slot["path"] = temp.path + "/leaf.qcow2";
+    vm["disks"].append(slot);
+    config::DiskFileLeases pool;
+    auto refused = [&](const Json::Value& candidate) {
+        auto lease = pool.acquire(config::disk_start_files(candidate, registry));
+        try { config::refuse_snapshots_for_writing(candidate, registry, *lease); return false; }
+        catch (const std::runtime_error& error) {
+            check(std::string(error.what()).find(temp.path + "/leaf.qcow2") == 0, "the refusal names the disk");
+            return true;
+        }
+    };
+    temp.raw("leaf.qcow2", image);
+    check(!refused(vm), "an image without snapshots starts");
+    temp.raw("leaf.qcow2", "raw");
+    check(!refused(vm), "a short raw image starts");
+    image[63] = 1;
+    temp.raw("leaf.qcow2", image);
+    check(refused(vm), "a writable image with a snapshot is refused");
+    vm["disks"][0]["readonly"] = true;
+    check(!refused(vm), "a read-only image may hold snapshots");
+    vm["disks"][0]["readonly"] = false;
+    vm["backend"] = "QEMU";
+    check(!refused(vm), "QEMU handles snapshots itself");
+    vm["backend"] = "AVF";
+    check(refused(vm), "AVF also runs crosvm");
+    image[63] = 0;
+    temp.raw("leaf.qcow2", image);
+    image[63] = 1;
+    temp.raw("base.qcow2", image);
+    check(!refused(vm), "a base opened read-only may hold snapshots");
+}
 void leased_read_descriptor() {
     Temporary temp;
     temp.raw("image", "original");
@@ -563,6 +604,7 @@ int main() {
         {"disk_structure_transition_validation", structure_transition_validation},
         {"disk_start_reference_readonly_validation", disk_start_validation},
         {"disk_file_leases_alias_batch_release", disk_file_leases},
+        {"disk_start_refuses_snapshots", disk_start_refuses_snapshots},
         {"disk_lease_read_descriptor", leased_read_descriptor},
         {"disk_lease_file_io_permissions_identity", leased_file_io},
         {"disk_lease_sync_admitted_writes", leased_write_sync},

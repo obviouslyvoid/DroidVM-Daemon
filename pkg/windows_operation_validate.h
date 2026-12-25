@@ -476,6 +476,12 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         normalized["partition"] = part;
         normalized["path"] = text(op["path"], 1024);
         normalized["newPath"] = text(op["newPath"], 1024);
+    } else if (action == "disk-fs-clear-dirty") {
+        allow_only({"action", "diskId", "partition"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto part = op.isMember("partition") ? text(op["partition"], 16) : std::string("windows");
+        if (part != "windows" && part != "esp") invalid();
+        normalized["partition"] = part;
     } else if (action == "reset-specialize" || action == "list-capabilities") {
         allow_only({"action", "diskId"});
         normalized["diskId"] = id(op["diskId"]);

@@ -251,12 +251,13 @@ bool perf_requests_fit(const std::map<int32_t, CpuList>& affinity, int64_t vcpus
     }
     return true;
 }
-void cpu_placement(const Json::Value& item, const HostFacts& host, std::vector<std::string>& args) {
+// pin_default: whether a VM that does not mention cpu_pin_auto is pinned.
+void cpu_placement(const Json::Value& item, const HostFacts& host, bool pin_default, std::vector<std::string>& args) {
     auto affinity = parse_affinity(string(item, "cpu_affinity", ""));
     // CpuPlacementPlan.of: with no affinity of its own, cpu_pin_auto still pins
     // one core per vCPU, chosen on this phone; capacity, clusters and the
     // virtual cpufreq then follow as for any pinned VM.
-    if (affinity.empty() && boolean(item, "cpu_pin_auto", access("/sys/module/sgpu", F_OK) == 0))
+    if (affinity.empty() && boolean(item, "cpu_pin_auto", pin_default))
         affinity = auto_affinity(std::max<int64_t>(integer(item, "cpu_count", 1), 1), host.cpu_cores);
     if (affinity.empty()) return;
     std::map<int32_t, int64_t> capacity;
@@ -1362,7 +1363,15 @@ struct Builder {
         args.push_back(decimal(std::max<int64_t>(integer(item, "memory_mb", 512), 64)));
         args.push_back("--cpus");
         args.push_back(decimal(std::max<int64_t>(integer(item, "cpu_count", 1), 1)));
-        cpu_placement(item, host, args);
+        // GenieZone shows the guest the PMU of whichever core a vCPU is on. Windows
+        // stops with 0x5C (0x9000, ...) when a later vCPU starts on a core with fewer
+        // counters than the boot vCPU had, which a floating VM on big and little cores
+        // runs into at random. Auto pinning gives vCPU 0 the weakest core, with the
+        // fewest. Firmware boots only: nothing here tells Windows from another guest.
+        // Xclipse phones pin by default too: a floating vCPU ends up on the little cores.
+        const bool pin_default = access("/sys/module/sgpu", F_OK) == 0 || (boot.uefi && integer(item, "cpu_count", 1) > 1 &&
+            resolve_hypervisor(item, host, Backend::crosvm) == "GENIEZONE");
+        cpu_placement(item, host, pin_default, args);
         if (run.gpu_cgroup_path) {
             args.push_back("--gpu-cgroup-path");
             args.push_back(*run.gpu_cgroup_path);

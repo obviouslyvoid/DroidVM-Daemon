@@ -8,6 +8,8 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <sstream>
+#include <thread>
 #include <unistd.h>
 
 using namespace droidvm;
@@ -170,6 +172,44 @@ void private_lease_outlives_worker() {
     retained.reset();
     check(static_cast<bool>(leases->acquire({{path, true}})), "exclusive disk ownership releases after retained sync handle");
 }
+// The code "exited" carries is what the App tells a failure by.
+void stop_during_start_is_no_failure() {
+    for (const bool stopped : {true, false}) {
+        Fixture fixture;
+        fixture.context.private_console = false;
+        auto leases = std::make_shared<config::DiskFileLeases>();
+        fixture.context.acquire_disks = std::make_shared<vm::RuntimeContext::AcquireDisks>(
+            [leases](const Json::Value&) { return leases->acquire({}); });
+        std::atomic<bool> validating{false};
+        fixture.context.validate_disks = std::make_shared<vm::RuntimeContext::ValidateDisks>(
+            [&](const Json::Value&, const config::DiskFileLeases::Lease&,
+                    const std::function<bool()>& cancelled) -> vm::RuntimeContext::DiskImages {
+                validating = true;
+                const auto limit = std::chrono::steady_clock::now() + 5s;
+                while (stopped && !cancelled() && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+                throw std::runtime_error("disk validation ended");
+            });
+        const auto value = definition();
+        auto target = std::make_shared<vm::VmRuntime>(value["id"].asString(), value, fixture.context);
+        check(target->start(), "worker starts");
+        const auto limit = std::chrono::steady_clock::now() + 5s;
+        while (!validating && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+        if (stopped) check(target->stop(), "a starting VM can be stopped");
+        while (target->state() != vm::State::stopped && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+        target->shutdown(2s);
+        int exits = 0;
+        for (const auto& text : fixture.events.drain()) {
+            const auto from = text.find('{');
+            Json::Value event;
+            std::istringstream input(from == std::string::npos ? "" : text.substr(from));
+            if (!Json::parseFromStream(Json::CharReaderBuilder(), input, &event, nullptr)) continue;
+            if (event["data"]["event"] != "exited") continue;
+            ++exits;
+            check(event["data"]["exit_code"].asInt() == (stopped ? 0 : -1), "only a failed start reports a failure");
+        }
+        check(exits == 1, "one exit is announced");
+    }
+}
 void unsafe_private_channels_refused() {
     Fixture fixture;
     auto expect_refused = [&](Json::Value value) {
@@ -299,6 +339,7 @@ int main() {
         {"private_admission_and_worker", private_admission_and_worker},
         {"isolation_is_not_a_json_option", isolation_is_not_a_json_option},
         {"private_lease_outlives_worker", private_lease_outlives_worker},
+        {"stop_during_start_is_no_failure", stop_during_start_is_no_failure},
         {"unsafe_private_channels_refused", unsafe_private_channels_refused},
         {"migration_serial_defaults_accepted", migration_serial_defaults_accepted},
         {"reboot_keeps_the_panel", reboot_keeps_the_panel},

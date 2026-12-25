@@ -650,6 +650,10 @@ struct NtfsDirItem {
     uint8_t name_space = 0;
 };
 
+// How much of a directory's index is read. WinSxS alone needs about 5 MiB; a
+// damaged run list must not make this go on for ever.
+constexpr uint64_t max_index_bytes = 64ULL << 20;
+
 void parse_index_entries(const uint8_t* start, size_t avail, std::map<uint64_t, NtfsDirItem>& out) {
     size_t pos = 0;
     while (pos + 16 <= avail) {
@@ -810,12 +814,12 @@ DiskFsListing list_ntfs(
 
         if (!alloc_runs.empty()) {
             std::vector<uint8_t> block(index_block_size);
-            size_t blocks_read = 0;
+            uint64_t index_bytes = 0;
             for (const auto& r : alloc_runs) {
                 if (r.sparse) continue;
                 uint64_t rbytes = r.clusters * cluster_bytes;
-                for (uint64_t off = 0; off + index_block_size <= rbytes && blocks_read < 1024;
-                     off += index_block_size, ++blocks_read) {
+                for (uint64_t off = 0; off + index_block_size <= rbytes && index_bytes < max_index_bytes;
+                     off += index_block_size, index_bytes += index_block_size) {
                     disk.read(part.offset + r.lcn * cluster_bytes + off, block.data(), block.size());
                     if (std::memcmp(block.data(), "INDX", 4) != 0) continue;
                     if (!apply_usa_fixup(block.data(), block.size(), bps)) continue;
@@ -993,12 +997,12 @@ uint64_t stream_ntfs_file(
         }
         if (!alloc_runs.empty()) {
             std::vector<uint8_t> block(index_block_size);
-            size_t blocks_read = 0;
+            uint64_t index_bytes = 0;
             for (const auto& r : alloc_runs) {
                 if (r.sparse) continue;
                 uint64_t rbytes = r.clusters * cluster_bytes;
-                for (uint64_t off = 0; off + index_block_size <= rbytes && blocks_read < 1024;
-                     off += index_block_size, ++blocks_read) {
+                for (uint64_t off = 0; off + index_block_size <= rbytes && index_bytes < max_index_bytes;
+                     off += index_block_size, index_bytes += index_block_size) {
                     disk.read(part.offset + r.lcn * cluster_bytes + off, block.data(), block.size());
                     if (std::memcmp(block.data(), "INDX", 4) != 0) continue;
                     if (!apply_usa_fixup(block.data(), block.size(), bps)) continue;

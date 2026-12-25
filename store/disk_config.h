@@ -35,4 +35,7 @@ DiskReferences disk_references(const Json::Value& vms, const Json::Value& regist
 void validate_disk_start(const Json::Value& vm, const Json::Value& vms, const Json::Value& registry);
 std::vector<DiskFileLeases::Request> disk_start_files(const Json::Value& vm, const Json::Value& registry);
 std::map<std::string, std::optional<std::string>> disk_start_parents(const Json::Value& vm, const Json::Value& registry);
+// crosvm never copies a cluster an internal snapshot still shares, so it must not
+// write to a qcow2 image that holds one. Throws naming the disk; QEMU VMs pass.
+void refuse_snapshots_for_writing(const Json::Value& vm, const Json::Value& registry, const DiskFileLeases::Lease& lease);
 }

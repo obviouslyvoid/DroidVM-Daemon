@@ -97,7 +97,9 @@ AvfLaunch avf_command(const Json::Value& config, const AvfRun& run, const BootPl
     auto name = trim(string(config, "name"));
     if (name.empty()) name = "droidvm";
     const auto memory_mb = std::max<int64_t>(integer(config, "memory_mb", 512), 64);
-    const auto cpus = std::max<int64_t>(integer(config, "cpus", 1), 1);
+    const auto cpus = std::max<int64_t>(integer(config, "cpu_count", 1), 1);
+    // An older `vm` can only give one vCPU or every host CPU.
+    const bool all_host_cpus = cpus > 1 && !run.cpu_count_topology;
 
     Json::Value vm_cfg(Json::objectValue);
     vm_cfg["platform_version"] = "~1.0";
@@ -122,6 +124,8 @@ AvfLaunch avf_command(const Json::Value& config, const AvfRun& run, const BootPl
         // AVF virtmgr only connects console input to virtio-console (hvc0);
         // serial0 (ttyS0) is output-only. Default to hvc0 for interactive shells.
         if (!has_token_prefix(params, "console=")) append_param(params, "console=hvc0");
+        if (all_host_cpus && !has_token_prefix(params, "nr_cpus=") && !has_token_prefix(params, "maxcpus="))
+            append_param(params, "nr_cpus=" + decimal(cpus));
         if (run.hypervisor_version == "GenieZone" && is_builtin_linux_kernel(boot.kernel, data)) {
             bool added = false;
             if (!has_token_prefix(params, "swiotlb=")) {
@@ -163,11 +167,16 @@ AvfLaunch avf_command(const Json::Value& config, const AvfRun& run, const BootPl
 
     result.vm_config = std::move(vm_cfg);
 
+    if (all_host_cpus && boot.uefi)
+        result.warnings.push_back("This Android version cannot limit AVF vCPUs; the VM gets every host CPU");
+    const auto topology = cpus <= 1 ? std::string("one_cpu")
+        : all_host_cpus ? std::string("match_host") : "cpu_count=" + decimal(cpus);
+
     std::vector<std::string> vm_args{
         run.vm_binary,
         "run",
         "--name", name,
-        "--cpu-topology", cpus <= 1 ? "one_cpu" : "match_host",
+        "--cpu-topology", topology,
         "-m", decimal(memory_mb),
     };
     if (!boot.uefi) vm_args.push_back("--enable-earlycon");

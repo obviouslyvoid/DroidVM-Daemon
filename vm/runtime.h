@@ -39,8 +39,11 @@ bool crosvm_disk_capabilities_supported(const std::string& executable, const std
 // Whether `crosvm run --help` lists the long option (e.g. "--uvc-camera") or
 // a device sub-option (e.g. "magnetometer") as a whole word. The help text is
 // cached per executable path, size and mtime, so a prebuilt update is seen.
+// Only descriptions can be looked for: the synopsis of an option is not printed.
 bool crosvm_run_option_supported(const std::string& executable, const std::string& library_dir,
                                  const std::string& option, const std::function<bool()>& cancelled);
+// How the help describes name= of --serial.
+inline constexpr const char* crosvm_serial_name_help = "Console Port Name";
 // Whether the installed crosvm binary contains [text] at all, for a key
 // that never reaches `run --help` (a value parsed inside another option's
 // string, e.g. the AAudio attributes of a sound endpoint's host_device).
@@ -137,8 +140,9 @@ public:
     // Kept across guest reboots, restored after final stop or failed admission.
     bool start(std::optional<std::string> boot_entry = {}, const Json::Value& overrides = Json::Value(), bool clear_logs = false,
                std::optional<Observation> expected = {});
-    // Why the latest start() returned false at validation (unregistered or shared
-    // writable disk, refused disk lease, private-config rule); empty otherwise.
+    // Why the latest start() returned false: validation (unregistered or shared
+    // writable disk, refused disk lease, private-config rule), network setup or
+    // memory; empty otherwise.
     std::string start_refusal() const { std::lock_guard lock(state_mutex_); return start_refusal_; }
     bool stop(std::optional<Observation> expected = {});
     bool reboot(std::optional<Observation> expected = {});
@@ -262,5 +266,6 @@ private:
     void require_display(const Observation& expected) const; // state_mutex_ held
     int send_control(const std::string& command);
     void kill_process();
+    void end_process(); // asks the VMM to exit and makes sure that it does; lock_ held
 };
 }

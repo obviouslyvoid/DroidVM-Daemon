@@ -25,7 +25,7 @@ Json::Value base_avf_vm() {
     item["name"] = "Test AVF";
     item["backend"] = "AVF";
     item["hypervisor"] = "AUTO";
-    item["cpus"] = 4;
+    item["cpu_count"] = 4;
     item["memory_mb"] = 1024;
     return item;
 }
@@ -101,7 +101,7 @@ int main() {
         // 4. Root mode Linux 6.18 on GenieZone auto-applies workaround and runcon relay.
         {
             auto vm = base_avf_vm();
-            vm["cpus"] = 1;
+            vm["cpu_count"] = 1;
             vm["name"] = "vm's test";
 
             AvfRun run;
@@ -154,6 +154,31 @@ int main() {
             try { (void)avf_command(vm, run, boot, host); }
             catch (const std::runtime_error&) { threw = true; }
             require(threw, "protected AVF VM throws");
+        }
+
+        // 6. The configured CPU count reaches the guest, exactly or through nr_cpus.
+        {
+            const auto vm = base_avf_vm();
+            AvfRun run;
+            run.config_path = "/tmp/config.json";
+            BootPlan boot;
+            boot.uefi = false;
+            boot.kernel = "/tmp/vmlinuz";
+            const HostFacts host;
+
+            const auto older = avf_command(vm, run, boot, host);
+            require(contains(older.argv, "match_host"), "an older vm tool gets every host CPU");
+            require(older.vm_config["params"].asString().find("nr_cpus=4") != std::string::npos, "Linux is limited by nr_cpus");
+
+            run.cpu_count_topology = true;
+            const auto exact = avf_command(vm, run, boot, host);
+            require(contains(exact.argv, "cpu_count=4"), "a newer vm tool gets the exact count");
+            require(exact.vm_config["params"].asString().find("nr_cpus") == std::string::npos, "no nr_cpus with an exact count");
+
+            boot.cmdline = "maxcpus=2";
+            run.cpu_count_topology = false;
+            const auto custom = avf_command(vm, run, boot, host);
+            require(custom.vm_config["params"].asString().find("nr_cpus") == std::string::npos, "the user's CPU limit is kept");
         }
 
         std::cout << "avf_command_contract: ALL PASSED\n";
