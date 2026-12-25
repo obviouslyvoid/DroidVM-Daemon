@@ -11,8 +11,10 @@ class AndroidDisplayLease {
 public:
     virtual ~AndroidDisplayLease() = default;
     // The VMM pid (and optional crosvm binary + control socket for graceful pKVM stop)
-    // that the sentinel stops before any forced restoration.
-    virtual void watch(int pid, const std::string& crosvm_bin = {}, const std::string& control_socket = {}) = 0;
+    // that the sentinel stops before any forced restoration. Called while the process
+    // is still held back from exec. False when the sentinel did not confirm it, because
+    // Android is being restored: the VMM must not run then, as nothing would stop it.
+    virtual bool watch(int pid, const std::string& crosvm_bin = {}, const std::string& control_socket = {}) = 0;
     // False once Android is being restored, e.g. by the volume-button rescue. A
     // guest reboot keeps its lease and asks this before it launches again.
     virtual bool held() const = 0;

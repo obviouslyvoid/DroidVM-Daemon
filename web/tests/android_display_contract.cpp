@@ -239,11 +239,14 @@ struct FakeSentinel final : AndroidSentinel {
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<std::string> lines;
-    bool closed = false, restored_once = false;
+    bool closed = false;
+    std::atomic<bool> restored_once{false};
     std::vector<std::string> commands;
     std::unique_ptr<AndroidWatchdog> watchdog;
     std::unique_ptr<AndroidWifiSession> wifi;
     std::thread worker;
+    // What the volume buttons do: cancel the takeover, or restore after it without being asked.
+    std::atomic<bool> cancel{false}, gone{false};
     FakeSentinel(Phone& device, AndroidDisplayIo hooks, AndroidDisplayPlan request, const std::string& failure = {}) : phone(device), io(std::move(hooks)), plan(std::move(request)) {
         try {
             if (!failure.empty()) throw std::runtime_error(failure);
@@ -263,8 +266,14 @@ struct FakeSentinel final : AndroidSentinel {
             catch (const std::exception& error) { push(std::string("wifi-failed ") + error.what()); }
             return;
         }
-        if (line != "restore" || restored_once) return;
-        restored_once = true;
+        if (gone) return; // it reads nothing once it restores
+        if (line == "confirm") { push(cancel ? "canceled" : "holding"); if (cancel) restore_by_itself("volume-combo"); return; }
+        if (line.starts_with("watch ")) { push("watching " + line.substr(6, line.find('|') - 6)); return; }
+        if (line == "restore") begin_restore();
+    }
+    void restore_by_itself(const std::string& reason) { gone = true; push("progress " + reason); begin_restore(); }
+    void begin_restore() {
+        if (restored_once.exchange(true)) return;
         worker = std::thread([this] {
             try {
                 android_display_restore(io, plan, watchdog.get(), [this](const std::string& phase) { push("progress " + phase); }, wifi.get());
@@ -297,6 +306,7 @@ struct Fixture {
     TaskService tasks{limits()};
     std::vector<std::shared_ptr<FakeSentinel>> sentinels;
     std::string watchdog_reason, sentinel_failure;
+    bool cancel_takeover = false;
     std::string rescue_reason;
     bool watchdog_required = true;
     std::unique_ptr<AndroidDisplayService> service;
@@ -354,6 +364,7 @@ struct Fixture {
         };
         hooks.spawn_sentinel = [this](const AndroidDisplayPlan& plan) -> std::unique_ptr<AndroidSentinel> {
             auto sentinel = std::make_shared<FakeSentinel>(phone, io(), plan, sentinel_failure);
+            sentinel->cancel = cancel_takeover;
             sentinels.push_back(sentinel);
             return std::make_unique<SentinelRef>(sentinel);
         };
@@ -737,6 +748,44 @@ int main() {
             check(f.index("kill 19") < f.index("kill 18"), "frozen framework thawed when zygote cannot stop");
             check(api.read(admin)["lastRestore"]["ok"] == false, "failure recorded");
             check(!f.phone.netd_clean, "live old framework's netd is not reset");
+        }
+        {   // Volume buttons held during the takeover: no lease, and Android comes back once.
+            Fixture f;
+            f.cancel_takeover = true;
+            try { f.service->acquire("vm-a", "Linux", true); throw std::logic_error("canceled takeover granted a lease"); }
+            catch (const std::runtime_error& error) { check(std::string(error.what()).find("volume buttons") != std::string::npos, "the cancellation is explained"); }
+            check(f.service->drain(10s), "a canceled takeover restores Android");
+            check(f.phone.prop("init.svc.surfaceflinger") == "running" && f.phone.prop("init.svc.zygote") == "running", "Android runs again");
+            f.cancel_takeover = false;
+            auto lease = f.service->acquire("vm-a", "Linux", true);
+            check(lease->watch(557), "the next start works");
+            lease.reset();
+            check(f.service->drain(10s), "and gives the panel back");
+        }
+        {   // Held after the takeover, before crosvm runs: the launch must hear "no".
+            Fixture f;
+            auto lease = f.service->acquire("vm-a", "Linux", true);
+            check(lease->held(), "the panel is ours");
+            f.sentinels.back()->restore_by_itself("volume-combo");
+            check(!lease->watch(558), "a VMM is refused once Android comes back");
+            check(!lease->held(), "the lease is lost");
+            lease.reset();
+            check(f.service->drain(10s), "Android is restored");
+        }
+        {   // A hold counts by event time, even when the events are read late.
+            VolumeCombo late(5000);
+            late.key(true, true, 1000); late.key(false, true, 1200);
+            check(late.pressed() && !late.held(6199), "4.999 s are not enough");
+            late.key(true, false, 6200);
+            check(late.held(90000), "released after 5 s, read later");
+            VolumeCombo brief(5000);
+            brief.key(true, true, 1000); brief.key(false, true, 1000); brief.key(false, false, 3000);
+            check(!brief.held(90000), "a short press never counts");
+            brief.key(false, true, 91000);
+            check(!brief.held(95999) && brief.held(96000), "the hold restarts with the second press");
+            VolumeCombo lost(5000);
+            lost.key(true, true, 0); lost.key(false, true, 0); lost.reset();
+            check(!lost.held(9000), "lost events end the hold");
         }
         for (const std::string mode : {"no-default", "unvalidated", "unknown", "delayed", "offline", "old-server", "netd-stop"}) {
             Fixture f; auto api = f.api();

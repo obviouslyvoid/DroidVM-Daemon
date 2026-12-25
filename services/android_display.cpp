@@ -372,6 +372,7 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
     bool restore_on_network_loss = false;
     Json::Value last_restore;
     std::shared_ptr<AndroidSentinel> sentinel;
+    int watching = 0; // the pid the sentinel confirmed
     std::thread reader;
     std::optional<std::pair<uint64_t, AndroidWatchdogStatus>> watchdog_cache; // observed at, status
     // The ABI check cannot see the driver's caller check; only the sentinel's
@@ -460,15 +461,28 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
                 if (io.log) io.log("Wi-Fi: " + line->substr(5));
                 continue;
             }
-            if (line->starts_with("progress ")) {
+            if (line->starts_with("watching ")) {
                 std::lock_guard lock(mutex);
-                progress = line->substr(9);
-                // Everything but a VM exit means the sentinel has begun restoring by itself.
-                if (phase == Phase::stopped && progress != "vm-exited") { phase = Phase::restoring; changed.notify_all(); }
+                watching = std::atoi(line->c_str() + 9);
+                changed.notify_all();
+                continue;
+            }
+            if (line->starts_with("progress ")) {
+                std::string own_reason;
+                {
+                    std::lock_guard lock(mutex);
+                    progress = line->substr(9);
+                    // Everything but a VM exit means the sentinel has begun restoring by itself.
+                    if (phase == Phase::stopped && progress != "vm-exited") {
+                        phase = Phase::restoring; own_reason = progress; changed.notify_all();
+                    }
+                }
+                if (!own_reason.empty() && io.log) io.log("Android display: restoring by itself: " + own_reason);
                 continue;
             }
             if (*line == "restored" || line->starts_with("failed ")) { outcome = *line; break; }
         }
+        if (outcome != "restored" && io.log) io.log("Android display: " + outcome);
         std::lock_guard lock(mutex);
         Json::Value result;
         result["ok"] = outcome == "restored";
@@ -635,9 +649,19 @@ struct AndroidDisplayService::Impl : std::enable_shared_from_this<Impl> {
                 set_progress("stop composer");
                 service(io, plan.composer_service, false);
             }
+            // The sentinel may have been asked to give the panel back meanwhile.
+            set_progress("confirm");
+            handle->send("confirm");
+            for (;;) {
+                const auto answer = handle->read_line(15s);
+                if (answer && answer->starts_with("wifi ")) continue;
+                if (answer && *answer == "holding") break;
+                throw std::runtime_error(answer && *answer == "canceled" ? "canceled with the volume buttons"
+                    : "the sentinel no longer holds the panel" + (answer && !answer->empty() ? " (" + *answer + ")" : std::string()));
+            }
         } catch (const std::exception& error) { fail(std::string("Android display stop failed, restoring: ") + error.what(), true); }
         std::lock_guard lock(mutex);
-        phase = Phase::stopped; progress = "stopped";
+        phase = Phase::stopped; progress = "stopped"; watching = 0;
         since = io.wall_ms();
         restore_at = auto_restore > 0 ? since + static_cast<uint64_t>(auto_restore) * 1000 : 0;
         sentinel = handle;
@@ -713,11 +737,15 @@ namespace {
 struct Lease final : vm::AndroidDisplayLease {
     std::shared_ptr<AndroidDisplayService::Impl> impl;
     explicit Lease(std::shared_ptr<AndroidDisplayService::Impl> owner) : impl(std::move(owner)) {}
-    void watch(int pid, const std::string& crosvm_bin = {}, const std::string& control_socket = {}) override {
-        std::lock_guard lock(impl->mutex);
-        if (impl->sentinel && impl->phase == AndroidDisplayService::Impl::Phase::stopped) {
-            impl->sentinel->send("watch " + std::to_string(pid) + "|" + crosvm_bin + "|" + control_socket);
-        }
+    bool watch(int pid, const std::string& crosvm_bin = {}, const std::string& control_socket = {}) override {
+        using Phase = AndroidDisplayService::Impl::Phase;
+        std::unique_lock lock(impl->mutex);
+        if (!impl->sentinel || impl->phase != Phase::stopped) return false;
+        impl->watching = 0;
+        impl->sentinel->send("watch " + std::to_string(pid) + "|" + crosvm_bin + "|" + control_socket);
+        // Sending proves nothing: the sentinel may have stopped reading a moment ago.
+        impl->changed.wait_for(lock, 15s, [&] { return impl->watching == pid || impl->phase != Phase::stopped; });
+        return impl->watching == pid && impl->phase == Phase::stopped;
     }
     bool held() const override {
         std::lock_guard lock(impl->mutex);
@@ -1110,7 +1138,10 @@ private:
         try { write_small(gpu_clock_path, std::string(gpu[idx]) + "\n"); } catch (...) {}
     }
 };
-std::vector<Fd> open_volume_key_inputs() {
+uint64_t steady_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+std::vector<Fd> open_volume_key_inputs(VolumeCombo& combo) {
     std::vector<Fd> out;
 #ifdef __linux__
     const auto bit = [](const unsigned long* bits, unsigned index) {
@@ -1125,6 +1156,15 @@ std::vector<Fd> open_volume_key_inputs() {
         if (ioctl(fd.get(), EVIOCGBIT(0, sizeof(evbits)), evbits) >= 0 && bit(evbits, EV_KEY) &&
             ioctl(fd.get(), EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0 &&
             (bit(keybits, KEY_VOLUMEUP) || bit(keybits, KEY_VOLUMEDOWN) || bit(keybits, KEY_POWER))) {
+            // The clock steady_clock reads, so event times can be compared with it.
+            int clock = CLOCK_MONOTONIC;
+            (void)ioctl(fd.get(), EVIOCSCLOCKID, &clock);
+            // A button that is already down sends no press event any more.
+            unsigned long state[(KEY_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {};
+            if (ioctl(fd.get(), EVIOCGKEY(sizeof(state)), state) >= 0) {
+                if (bit(state, KEY_VOLUMEUP)) combo.key(true, true, steady_ms());
+                if (bit(state, KEY_VOLUMEDOWN)) combo.key(false, true, steady_ms());
+            }
             out.push_back(std::move(fd));
         }
     }
@@ -1389,9 +1429,11 @@ int android_display_sentinel_main() {
     }
     catch (const std::exception& error) { return fail(error.what()); }
     say("ready");
-    auto key_inputs = plan.vol_combo_seconds > 0 ? open_volume_key_inputs() : std::vector<Fd>{};
-    bool vol_up_down = false, vol_down_down = false;
-    std::optional<std::chrono::steady_clock::time_point> combo_since;
+    VolumeCombo combo(static_cast<uint64_t>(std::max(plan.vol_combo_seconds, 0)) * 1000);
+    auto key_inputs = plan.vol_combo_seconds > 0 ? open_volume_key_inputs(combo) : std::vector<Fd>{};
+    // False until the daemon has stopped Android. Restoring before that would start services
+    // the daemon is still stopping, and the daemon would launch its VM regardless.
+    bool confirmed = false;
     Fd watched;
     std::string watched_bin, watched_sock;
     std::string watched_oom_path, watched_oom_score;
@@ -1419,7 +1461,7 @@ int android_display_sentinel_main() {
         const size_t key_base = events.size();
         // One entry per key input is expected below, in the same order.
         for (const auto& kfd : key_inputs) events.push_back({kfd.get(), POLLIN, 0});
-        const int timeout_ms = combo_since ? 250 : 2000;
+        const int timeout_ms = combo.pressed() ? 250 : 2000;
         const int count = poll(events.data(), static_cast<nfds_t>(events.size()), timeout_ms);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) { reason = std::string("poll: ") + std::strerror(errno); break; }
@@ -1429,7 +1471,7 @@ int android_display_sentinel_main() {
             if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
                 // Unplugged: poll() would report it forever, and its keys are never released.
                 key_inputs[i] = Fd();
-                vol_up_down = vol_down_down = false;
+                combo.reset();
                 power_since.reset();
                 continue;
             }
@@ -1438,13 +1480,14 @@ int android_display_sentinel_main() {
             while (read(key_inputs[i].get(), &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
                 if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
                     // Events were lost, releases possibly among them.
-                    vol_up_down = vol_down_down = false;
+                    combo.reset();
                     power_since.reset();
                     continue;
                 }
                 if (ev.type != EV_KEY) continue;
-                if (ev.code == KEY_VOLUMEUP) vol_up_down = (ev.value != 0);
-                else if (ev.code == KEY_VOLUMEDOWN) vol_down_down = (ev.value != 0);
+                if (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN)
+                    combo.key(ev.code == KEY_VOLUMEUP, ev.value != 0,
+                        static_cast<uint64_t>(ev.input_event_sec) * 1000 + static_cast<uint64_t>(ev.input_event_usec) / 1000);
                 else if (ev.code == KEY_POWER) {
                     if (ev.value == 1 && !power_since) {
                         power_since = std::chrono::steady_clock::now();
@@ -1497,16 +1540,10 @@ int android_display_sentinel_main() {
             }
         }
         std::erase_if(key_inputs, [](const Fd& fd) { return fd.get() < 0; });
-        if (plan.vol_combo_seconds > 0) {
-            if (vol_up_down && vol_down_down) {
-                if (!combo_since) combo_since = std::chrono::steady_clock::now();
-                else if (std::chrono::steady_clock::now() - *combo_since >= std::chrono::seconds(plan.vol_combo_seconds)) {
-                    reason = "volume-combo";
-                    break;
-                }
-            } else {
-                combo_since.reset();
-            }
+        // During the takeover the daemon learns of it with its next request.
+        if (plan.vol_combo_seconds > 0 && combo.held(steady_ms()) && confirmed) {
+            reason = "volume-combo";
+            break;
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
@@ -1564,7 +1601,7 @@ int android_display_sentinel_main() {
                     try { write_small("/sys/class/sec/tsp/enabled", "2,1\n"); } catch (...) {}
                 }
             }
-            if (plan.thermal_limit_deci_c > 0) {
+            if (confirmed && plan.thermal_limit_deci_c > 0) {
                 if (const auto temp = read_battery_temp_deci_c(); temp && *temp >= plan.thermal_limit_deci_c) {
                     reason = "battery-thermal-guard";
                     break;
@@ -1599,6 +1636,13 @@ int android_display_sentinel_main() {
                     stop_loop_armed = true;
                     exynos_perf.apply();
                 }
+                else if (command == "confirm") {
+                    if (plan.vol_combo_seconds > 0 && combo.held(steady_ms())) { say("canceled"); reason = "volume-combo"; }
+                    else { confirmed = true; say("holding"); }
+                }
+                else if (command == "start-wifi" && plan.vol_combo_seconds > 0 && combo.held(steady_ms())) {
+                    say("wifi-failed canceled with the volume buttons"); reason = "volume-combo";
+                }
                 else if (command == "start-wifi") {
                     try {
                         if (!wifi || wifi_started) throw std::runtime_error("invalid Wi-Fi handoff request");
@@ -1619,6 +1663,8 @@ int android_display_sentinel_main() {
                     try {
                         const int vpid = std::stoi(pid_str);
                         watched = Fd(static_cast<int>(syscall(SYS_pidfd_open, vpid, 0)));
+                        // The daemon lets the VMM run only after this answer.
+                        if (watched.get() >= 0) say("watching " + std::to_string(vpid));
                         // A SIGKILL from lmkd or the OOM killer can hard-lock a pKVM host. Only exempt
                         // crosvm while the Android UI is stopped: with the UI running, lmkd kills the
                         // launcher over and over instead.
@@ -1668,6 +1714,15 @@ int android_display_sentinel_main() {
             say("progress kill-vm");
             syscall(SYS_pidfd_send_signal, watched.get(), SIGKILL, nullptr, 0);
             (void)wait_pidfd_exit(watched.get(), 10000);
+        }
+        // Android's display service crashes while crosvm holds the panel, and init answers a
+        // few such crashes with a reboot that also rolls back system updates. A VMM that may
+        // not be killed is therefore waited for, however long it takes.
+        while (!exited && plan.pkvm_safe_stop) {
+            say("progress waiting for the VM to exit");
+            try { if (watchdog) watchdog->kick(watchdog_kick_seconds); } catch (...) {}
+            syscall(SYS_pidfd_send_signal, watched.get(), SIGTERM, nullptr, 0);
+            exited = wait_pidfd_exit(watched.get(), 10000);
         }
         if (!exited && !watched_oom_path.empty()) {
             // crosvm outlives the session: end its exemption before the Android UI returns.

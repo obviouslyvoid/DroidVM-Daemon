@@ -245,13 +245,19 @@ void migration_serial_defaults_accepted() {
 }
 struct Panel : vm::AndroidDisplayControl {
     std::atomic<int> acquired{0}, released{0};
-    std::atomic<bool> held{true};
+    std::atomic<bool> held{true}, refuse_watch{false};
+    std::atomic<int> refused{0};
     std::mutex mutex;
     std::vector<int> watched;
     struct Lease final : vm::AndroidDisplayLease {
         Panel& panel;
         explicit Lease(Panel& owner) : panel(owner) {}
-        void watch(int pid, const std::string&, const std::string&) override { std::lock_guard lock(panel.mutex); panel.watched.push_back(pid); }
+        bool watch(int pid, const std::string&, const std::string&) override {
+            std::lock_guard lock(panel.mutex);
+            if (panel.refuse_watch) { ++panel.refused; return false; }
+            panel.watched.push_back(pid);
+            return true;
+        }
         bool held() const override { return panel.held; }
         ~Lease() override { ++panel.released; }
     };
@@ -333,6 +339,17 @@ void rescue_while_rebooting_stops_the_vm() {
     check(rig.panel.launches() == 1 && rig.panel.acquired == 1, "a rescued reboot neither launches nor retakes the panel");
     check(rig.stdio().find("took the display back") != std::string::npos, "the reason is logged");
 }
+// Both volume buttons held while the VM starts: Android is already coming back when crosvm
+// would launch. crosvm must never run then, because it would hold the panel Android needs.
+void rescue_during_start_never_runs_the_vmm() {
+    RebootRig rig;
+    rig.panel.refuse_watch = true;
+    check(rig.target->start(), "KMS VM start is admitted");
+    check(rig.wait([&] { return rig.panel.released == 1 && rig.target->state() == vm::State::stopped; }), "the start ends and gives the panel back");
+    check(rig.panel.refused == 1 && rig.panel.launches() == 0, "the launch asked once and was refused");
+    check(!std::filesystem::exists(rig.fixture.directory / "ran-once"), "crosvm was never executed");
+    check(rig.stdio().find("taking the display back") != std::string::npos, "the reason is logged");
+}
 }
 int main() {
     return run({{"private_history_has_no_file", private_history_has_no_file},
@@ -344,5 +361,6 @@ int main() {
         {"migration_serial_defaults_accepted", migration_serial_defaults_accepted},
         {"reboot_keeps_the_panel", reboot_keeps_the_panel},
         {"stop_while_rebooting_gives_the_panel_back", stop_while_rebooting_gives_the_panel_back},
-        {"rescue_while_rebooting_stops_the_vm", rescue_while_rebooting_stops_the_vm}});
+        {"rescue_while_rebooting_stops_the_vm", rescue_while_rebooting_stops_the_vm},
+        {"rescue_during_start_never_runs_the_vmm", rescue_during_start_never_runs_the_vmm}});
 }

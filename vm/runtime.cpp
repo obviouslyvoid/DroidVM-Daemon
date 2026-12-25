@@ -1180,11 +1180,6 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         std::lock_guard lock(state_mutex_);
         vnc_endpoints_ = command.vnc_endpoints;
         webrtc_endpoints_ = command.webrtc_endpoints;
-        if (android_display_ && pid_ > 0) {
-            const std::string bin = command.argv.empty() ? std::string() : command.argv[0];
-            const std::string sock = control_socket_.value_or(std::string());
-            android_display_->watch(static_cast<int>(pid_), bin, sock);
-        }
     }
     return true;
 }
@@ -1539,6 +1534,18 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
             lease->verify();
             if (before_exec) before_exec(pid);
             lease->verify();
+        };
+    }
+    AndroidDisplayLease* panel = nullptr;
+    std::string control_socket;
+    { std::lock_guard lock(state_mutex_); panel = android_display_.get(); if (std::string_view(label) == "crosvm") control_socket = control_socket_.value_or(std::string()); }
+    if (panel) {
+        // Exec waits for the sentinel to know this process, so no VMM can run that nobody
+        // stops before Android takes the panel back. Only this worker releases the lease.
+        auto before_exec = std::move(options.before_exec);
+        options.before_exec = [panel, control_socket, bin = argv.front(), before_exec = std::move(before_exec)](pid_t pid) {
+            if (before_exec) before_exec(pid);
+            if (!panel->watch(static_cast<int>(pid), bin, control_socket)) throw std::runtime_error("Android is taking the display back");
         };
     }
     try {

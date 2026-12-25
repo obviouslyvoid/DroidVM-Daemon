@@ -61,8 +61,11 @@ struct AndroidDisplayPlan {
     static AndroidDisplayPlan parse(const Json::Value& value);
 };
 // One sentinel process, or a fixture standing in for it. Lines are newline
-// terminated. To the sentinel: "watch <pid>", "unwatch", "restore". From it:
-// "ready", "progress <phase>", "restored", "failed <message>".
+// terminated. To the sentinel: "zygote-stopped", "start-wifi", "confirm" once Android is
+// stopped, "watch <pid>", "unwatch", "restore". From it: "ready", "holding" or "canceled"
+// (the answer to "confirm"), "watching <pid>", "progress <phase>", "restored",
+// "failed <message>". It answers nothing once it restores, so a missing answer means the
+// panel is not ours.
 class AndroidSentinel {
 public:
     virtual ~AndroidSentinel() = default;
@@ -71,6 +74,30 @@ public:
     virtual std::optional<std::string> read_line(std::chrono::milliseconds timeout) = 0;
     // Drop the pipes; a later read_line returns "". Never kills the sentinel.
     virtual void close() = 0;
+};
+// Both volume buttons held long enough. Works on event times, so a hold is also seen when
+// the events are read later, after the reader was busy.
+class VolumeCombo {
+public:
+    explicit VolumeCombo(uint64_t hold_ms) : hold_ms_(hold_ms) {}
+    void key(bool up, bool down, uint64_t at_ms) {
+        (void)held(at_ms);
+        (up ? up_ : down_) = down;
+        if (!up_ || !down_) since_.reset();
+        else if (!since_) since_ = at_ms;
+    }
+    // Events were lost, releases possibly among them.
+    void reset() { up_ = down_ = false; since_.reset(); }
+    bool pressed() const { return since_.has_value(); }
+    // Stays true once the hold was long enough.
+    bool held(uint64_t now_ms) {
+        if (since_ && now_ms >= *since_ && now_ms - *since_ >= hold_ms_) done_ = true;
+        return done_;
+    }
+private:
+    uint64_t hold_ms_;
+    bool up_ = false, down_ = false, done_ = false;
+    std::optional<uint64_t> since_;
 };
 class AndroidWatchdog {
 public:
