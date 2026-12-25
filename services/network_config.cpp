@@ -4,6 +4,7 @@
 #include "store/network_config.h"
 #include "store/vm_ownership.h"
 #include "common/identity.h"
+#include <chrono>
 #include <regex>
 #include <set>
 #include <vector>
@@ -384,7 +385,12 @@ std::string NetworkConfigService::change(const CallContext& caller, Json::Value 
             throw ServiceError(ErrorCode::invalid_argument, "Config name already exists: " + config::string(value, "name"));
     }
     if (updating) { preserve(rows[found->second], value, network_shape()); rows[found->second] = std::move(value); }
-    else rows.append(std::move(value));
+    else {
+        if (!value.isMember("created_at"))
+            value["created_at"] = Json::Int64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        rows.append(std::move(value));
+    }
     auto next = decode(std::move(document), false);
     install(std::move(next));
     return id;

@@ -92,6 +92,9 @@ void extension_merge_and_null() {
     check(result["extension"] == "old" && result["l3"]["future_section"].asBool(), "unknown fields survive old client replacement");
     check(result["l3"]["vlans"][1]["future_vlan"] == 11 && result["l3"]["vlans"][1]["ipv4"]["dhcp"]["future_dhcp"] == 13,
           "VLAN identity merge survives reordering");
+    check(result["created_at"].asInt64() > 0, "a new network is stamped, and an edit without the stamp keeps it");
+    auto dated = network("dated"); dated["created_at"] = Json::Int64(1700000000000);
+    check(service.get(admin, service.create(admin, dated))["created_at"].asInt64() == 1700000000000, "a supplied creation time is kept");
     edited.removeMember("l3"); edited["extension"] = Json::Value();
     service.update(admin, edited);
     result = service.get(admin, id);
