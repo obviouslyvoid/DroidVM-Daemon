@@ -82,6 +82,41 @@ std::string crosvm_option_value(const std::string& value) {
     for (char c : value) { if (c == '\\' || c == '"') result += '\\'; result += c; }
     return result + '"';
 }
+namespace {
+// Replaces every `key=` value of an option list. A value that contains commas or quotes cannot
+// be told from the options after it, so the text up to the next option that vnc_arg() and
+// webrtc_arg() write, or else the rest of the argument, goes with it.
+void redact(std::string& arg, size_t from, std::string_view key) {
+    for (size_t at = from; (at = arg.find(key, at)) != std::string::npos;) {
+        const auto value = at + key.size();
+        if (at != from && arg[at - 1] != ',') { at = value; continue; }
+        auto end = std::min(arg.find(",view-only=", value), arg.find(",stun=", value));
+        if (end == std::string::npos && arg.find_first_of("\"'\\", value) == std::string::npos) end = arg.find(',', value);
+        if (end == std::string::npos) end = arg.size();
+        arg.replace(value, end - value, "***");
+        at = value + 3;
+    }
+}
+}
+std::string loggable_command(const std::vector<std::string>& argv) {
+    std::string line, option;
+    for (auto arg : argv) {
+        // Both `--vnc-server LIST` and `--vnc-server=LIST`; QEMU takes one or two dashes.
+        const auto equals = arg.starts_with("-") ? arg.find('=') : std::string::npos;
+        const auto name = equals == std::string::npos ? option : arg.substr(0, equals);
+        const size_t list = equals == std::string::npos ? 0 : equals + 1;
+        if (name == "--vnc-server") redact(arg, list, "password=");
+        else if (name == "--webrtc-server") redact(arg, list, "token=");
+        else if ((name == "-object" || name == "--object") && arg.compare(list, 7, "secret,") == 0) {
+            // QEMU doubles commas inside a value, and this one is written last.
+            if (const auto data = arg.find(",data=", list); data != std::string::npos) arg.replace(data + 6, std::string::npos, "***");
+        }
+        option = arg;
+        if (!line.empty()) line += ' ';
+        line += arg;
+    }
+    return line;
+}
 
 std::optional<Screen> find_screen(const Json::Value& config, const char* id) {
     const auto& screens = member(config, "screens");

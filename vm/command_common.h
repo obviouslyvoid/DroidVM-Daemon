@@ -61,6 +61,9 @@ std::string optimized_path(std::string path, const HostFacts& host);
 // Values embedded in backend option lists, not shell escaping.
 std::string qemu_option_value(const std::string& value);
 std::string crosvm_option_value(const std::string& value);
+// The command line as one log line, with the values of VNC passwords and WebRTC tokens
+// replaced. Only for display: the command itself is run from argv.
+std::string loggable_command(const std::vector<std::string>& argv);
 
 // --- VMScreenConfig ---
 struct Screen {

@@ -1483,13 +1483,9 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
     options.argv = argv;
     options.drop_to_shell = (std::string_view(label) == "avf" && geteuid() == 0);
     {
-        // One line with the exact argv, so a launch can be reproduced from the log.
-        std::string line;
-        for (const auto& arg : argv) {
-            if (!line.empty()) line += ' ';
-            line += arg;
-        }
-        context_.info("Executing: " + line);
+        // One line with the argv, so a launch can be reproduced from the log. Users share
+        // that log, so it does not get the display passwords and tokens.
+        context_.info("Executing: " + command::loggable_command(argv));
     }
     options.environment = merged_environment(env);
     if (geteuid() == 0) {
