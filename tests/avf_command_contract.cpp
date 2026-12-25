@@ -181,6 +181,29 @@ int main() {
             require(custom.vm_config["params"].asString().find("nr_cpus") == std::string::npos, "the user's CPU limit is kept");
         }
 
+        // 7. A network needs the app's launcher, which only knows the arguments built here.
+        {
+            auto vm = base_avf_vm();
+            AvfRun run;
+            run.config_path = "/tmp/config.json";
+            run.apk = "/data/app/x/base.apk";
+            BootPlan boot;
+            boot.uefi = true;
+            const HostFacts host;
+            require(avf_command(vm, run, boot, host).argv.front() == run.vm_binary, "no network keeps vm run");
+
+            vm["networks"].append(Json::Value(Json::objectValue));
+            const auto launch = avf_command(vm, run, boot, host);
+            require(launch.argv.front() == "/system/bin/app_process", "a network uses the launcher");
+            require(contains(launch.argv, "-Djava.class.path=/data/app/x/base.apk"), "the launcher comes from the APK");
+            require(!contains(launch.argv, "run") && contains(launch.argv, "-n"), "the launcher takes vm run's arguments");
+            require(launch.argv.back() == run.config_path, "the launcher gets the config last");
+
+            vm["extra_options"].append("--boost-uclamp");
+            const auto extra = avf_command(vm, run, boot, host);
+            require(extra.argv.front() == run.vm_binary && contains(extra.argv, "--boost-uclamp"), "extra options keep vm run");
+        }
+
         std::cout << "avf_command_contract: ALL PASSED\n";
         return 0;
     } catch (const std::exception& error) {

@@ -207,7 +207,10 @@ void atomic_restore_and_order() {
 }
 std::vector<OwnedFirewall::Rule> policy(bool ipv6, bool allow) {
     auto accept = rule(ipv6), drop = accept; drop.target = "DROP";
-    return allow ? std::vector<OwnedFirewall::Rule>{{"accept", accept}, {"drop", drop}} : std::vector<OwnedFirewall::Rule>{{"drop", drop}};
+    std::vector<OwnedFirewall::Rule> out;
+    if (allow) out.push_back({"accept", std::move(accept)});
+    out.push_back({"drop", std::move(drop)});
+    return out;
 }
 void durable_table_updates() {
     for (const bool ipv6 : {false, true}) {
@@ -233,7 +236,8 @@ void durable_table_updates() {
             check(owned.matches_table("test", ipv6, "filter", desired), "foreign head and interleaved rules do not invalidate policy");
             owned.replace_table("test", ipv6, "filter", desired);
         }
-        check(owned.inventory() == displaced && test.iptables.at_head({{external, external_tag}}),
+        const std::vector<Iptables::TaggedRule> external_head{{external, external_tag}};
+        check(owned.inventory() == displaced && test.iptables.at_head(external_head),
             "repeated reconciliation preserves foreign priority and durable identities");
         check(!owned.matches_table("test", ipv6, "filter", desired, true), "temporary protection still requires the hook head");
         owned.replace_table("test", ipv6, "filter", desired, true);

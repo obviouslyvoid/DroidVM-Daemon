@@ -24,6 +24,24 @@
 using namespace droidvm;
 using namespace droidvm::test;
 namespace {
+void qemu_uefi_on_gunyah() {
+    Json::Value config;
+    config["id"] = random_id(true); config["name"] = "qemu-uefi-contract";
+    vm::HostFacts host; host.has_gunyah = true;
+    bool refused = false;
+    try { (void)vm::qemu_command(config, {}, {}, host); }
+    catch (const std::runtime_error& error) { refused = std::string(error.what()).find("crosvm") != std::string::npos; }
+    check(refused, "UEFI on QEMU with Gunyah ends in a black screen and is refused");
+    config["boot"]["protocol"] = "linux";
+    config["boot"]["linux"]["source"] = "manual";
+    config["boot"]["linux"]["kernel"] = "/kernel";
+    const auto linux_boot = vm::qemu_command(config, {}, {}, host);
+    check(std::count(linux_boot.argv.begin(), linux_boot.argv.end(), "-kernel") == 1, "a Linux kernel still starts there");
+    config.removeMember("boot");
+    host.has_gunyah = false; host.has_kvm = true;
+    const auto kvm = vm::qemu_command(config, {}, {}, host);
+    check(std::count(kvm.argv.begin(), kvm.argv.end(), "-bios") + std::count(kvm.argv.begin(), kvm.argv.end(), "-drive") > 0, "KVM keeps UEFI");
+}
 void vnc_launch_metadata() {
     Json::Value config;
     config["id"] = random_id(true); config["name"] = "vnc-contract";
@@ -2430,6 +2448,7 @@ int main() {
         return run({{"crosvm_disk_capability_process", crosvm_disk_capability_process}});
     return run({{"guarded_lifecycle_observations", guarded_lifecycle_observations},
         {"crosvm_disk_capabilities", crosvm_disk_capabilities},
+        {"qemu_uefi_on_gunyah", qemu_uefi_on_gunyah},
         {"vnc_launch_metadata", vnc_launch_metadata},
         {"kms_launch_arguments", kms_launch_arguments},
         {"webrtc_launch_arguments", webrtc_launch_arguments},

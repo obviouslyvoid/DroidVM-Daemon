@@ -382,6 +382,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("exactly one of --run-dir/--data-dir and --apk are required");
         if (configuration_owner && data_directory.empty())
             throw std::runtime_error("--configuration-owner requires --data-dir");
+        // Services that keep files of their own (captures, storage pools, caches)
+        // read it from here; another package or Android user has another directory.
+        if (!data_directory.empty() && setenv("DROIDVM_DATA_DIR", data_directory.c_str(), 1) != 0)
+            throw std::system_error(errno, std::generic_category(), "set the data directory");
 #ifdef DROIDVM_KEYBOARD_FIXTURE
         if (keyboard_name.empty()) throw std::runtime_error("--test-keyboard-name is required");
 #endif
@@ -507,6 +511,7 @@ int main(int argc, char** argv) {
             droidvm::LegacyEvents legacy_events;
             droidvm::TaskLimits task_limits;
             task_limits.background_workers = 2;
+            task_limits.records = 1024; // Half an hour of clicking through the Windows pages.
             task_limits.max_result_bytes = 256u << 10; // Bounded package previews; shared retained quota is unchanged.
             // One gate admits configuration readers/writers and VM starts in coordinated mode.
             const auto configuration_gate = configuration_owner ? std::make_shared<droidvm::ConfigurationGate>() : nullptr;

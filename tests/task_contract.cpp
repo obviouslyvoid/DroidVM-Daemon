@@ -157,6 +157,18 @@ void retention_and_reservation() {
     error(ErrorCode::resource_exhausted, [&] { bytes.submit(owner, spec(32), ok); });
     milliseconds += 1800000;
     check(finished(bytes, bytes.submit(owner, spec(32), ok)).state == TaskState::succeeded, "byte reservation released");
+
+    // Finished tasks only count with their real size, so small results do not lock others out.
+    limits.records = 256;
+    limits.retained_bytes = 1u << 20;
+    limits.max_result_bytes = 256u << 10;
+    TaskService many(limits, now);
+    for (int i = 0; i < 100; ++i)
+        check(finished(many, many.submit(owner, spec(256u << 10), ok)).state == TaskState::succeeded, "room for the next task");
+    const auto wall = std::chrono::system_clock::now();
+    const auto last = finished(many, many.submit(owner, spec(), ok));
+    check(last.created_at >= wall - std::chrono::seconds(1) && last.finished_at && *last.finished_at >= last.created_at &&
+        *last.finished_at <= std::chrono::system_clock::now(), "times for people are wall-clock times");
 }
 
 void failure_and_progress() {

@@ -16,6 +16,7 @@ DiskReferences disk_references(const Json::Value& vms, const Json::Value& regist
     DiskReferences result;
     for (const auto& row : registry["disks"]) paths_by_id.emplace(uuid(row), disk_path(row));
     for (const auto& row : registry["disks"]) {
+        if (boolean(row, "template")) result.bases.insert(disk_path(row));
         Json::Value parent; parent["id"] = member(row, "parent");
         try {
             const auto found = paths_by_id.find(uuid(parent));

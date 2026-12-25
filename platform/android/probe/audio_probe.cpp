@@ -183,14 +183,16 @@ void run_audio_probe(Json::Value& report) {
         devices.append(std::move(device));
     }
     report["audio_table"] = audio_table(devices);
-    std::ifstream maps("/proc/self/maps");
-    if (!maps) throw std::runtime_error("cannot inspect native process maps");
-    std::string line;
-    bool runtime_loaded = false;
-    while (std::getline(maps, line)) {
-        if (line.find("/libart.so") != std::string::npos ||
-            line.find("/libjvm.so") != std::string::npos) runtime_loaded = true;
-    }
+    // Once per process: the daemon comes here for every look at the ports, and
+    // reading its whole memory map took more time than all the rest.
+    static const bool runtime_loaded = [] {
+        std::ifstream maps("/proc/self/maps");
+        if (!maps) throw std::runtime_error("cannot inspect native process maps");
+        std::string line;
+        while (std::getline(maps, line))
+            if (line.find("/libart.so") != std::string::npos || line.find("/libjvm.so") != std::string::npos) return true;
+        return false;
+    }();
     report["art_or_jvm_loaded"] = runtime_loaded;
     if (runtime_loaded) throw std::runtime_error("unexpected ART/JVM dependency");
     report["audio_enumeration_passed"] = true;

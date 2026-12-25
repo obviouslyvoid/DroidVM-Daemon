@@ -45,6 +45,11 @@ Json::Value task_summary(const TaskView& task) {
     if (task.progress.details.isObject() && !task.progress.details.empty()) value["details"] = task.progress.details;
     value["created_monotonic_ms"] = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(task.created.time_since_epoch()).count());
     if (task.finished) value["finished_monotonic_ms"] = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(task.finished->time_since_epoch()).count());
+    const auto wall = [](std::chrono::system_clock::time_point time) {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count());
+    };
+    value["created_ms"] = wall(task.created_at);
+    if (task.finished_at) value["finished_ms"] = wall(*task.finished_at);
     value["result_available"] = task.result_available || task.state == TaskState::succeeded;
     if (task.error) {
         value["error"]["code"] = error_code_name(*task.error);
@@ -116,6 +121,14 @@ struct Shared {
         record.view.state = state;
         record.view.cancellable = false;
         record.view.finished = now();
+        record.view.finished_at = std::max(std::chrono::system_clock::now(), record.view.created_at);
+        // Only the result itself is kept, not the space set aside for the largest one.
+        if (!record.view.result_available) record.encoded.clear();
+        record.encoded.shrink_to_fit();
+        const auto kept = std::min(record.reservation,
+            metadata_reservation + record.encoded.size() + record.request_signature.size());
+        reserved -= record.reservation - kept;
+        record.reservation = kept;
         changed(record);
     }
 };
@@ -316,6 +329,7 @@ TaskRef TaskService::submit(const CallContext& caller, TaskSpec spec, Work work,
     record->view.request_id = std::move(spec.request_id);
     record->request_signature = std::move(spec.request_signature);
     record->view.created = shared.now();
+    record->view.created_at = std::chrono::system_clock::now();
     record->operation_cancellable = spec.cancellable;
     record->result_limit = spec.result_bytes;
     record->reservation = reservation;

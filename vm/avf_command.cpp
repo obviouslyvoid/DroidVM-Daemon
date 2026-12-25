@@ -172,16 +172,27 @@ AvfLaunch avf_command(const Json::Value& config, const AvfRun& run, const BootPl
     const auto topology = cpus <= 1 ? std::string("one_cpu")
         : all_host_cpus ? std::string("match_host") : "cpu_count=" + decimal(cpus);
 
-    std::vector<std::string> vm_args{
-        run.vm_binary,
-        "run",
-        "--name", name,
-        "--cpu-topology", topology,
-        "-m", decimal(memory_mb),
-    };
+    std::vector<std::string> extra;
+    extra_options(config, extra);
+    std::vector<std::string> vm_args{run.vm_binary, "run"};
+    const bool network = has_network(config);
+    if (network && !run.apk.empty() && extra.empty()) {
+        // `vm run` takes -n but drops it for a custom VM. The app's launcher takes the same
+        // arguments and does turn the network on, but knows none of the user's extra options.
+        vm_args = {"/system/bin/app_process", "-Djava.class.path=" + run.apk, "/",
+            "cn.classfun.droidvm.lib.run.AvfNetworkRunner"};
+        result.warnings.push_back("AVF VMs use Android's shared network (NAT); the networks chosen for this VM do not apply");
+    } else if (network) {
+        result.warnings.push_back(run.apk.empty()
+            ? "This AVF VM starts without a network: the installed app was not found"
+            : "This AVF VM starts without a network: extra options cannot be combined with one");
+    }
+    for (const auto& arg : {std::string("--name"), name, std::string("--cpu-topology"), topology,
+             std::string("-m"), decimal(memory_mb)})
+        vm_args.push_back(arg);
     if (!boot.uefi) vm_args.push_back("--enable-earlycon");
-    if (has_network(config)) vm_args.push_back("-n");
-    extra_options(config, vm_args);
+    if (network) vm_args.push_back("-n");
+    vm_args.insert(vm_args.end(), extra.begin(), extra.end());
     vm_args.push_back(run.config_path);
 
     if (run.root_mode) {

@@ -1361,6 +1361,8 @@ bool VmRuntime::launch_avf(const Json::Value& config, const BootPlan& plan, std:
     run.stage_dir = stage_dir;
     run.hypervisor_version = read_android_property("ro.boot.hypervisor.version");
     run.root_mode = root_mode;
+    // An app update moves the APK while this daemon still runs.
+    if (access(context_.apk.c_str(), R_OK) == 0) run.apk = context_.apk;
     if (command::integer(config, "cpu_count", 1) > 1) run.cpu_count_topology = avf_accepts_cpu_count(vm_binary);
 
     try {

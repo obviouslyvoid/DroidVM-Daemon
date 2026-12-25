@@ -77,7 +77,8 @@ struct RuntimeContext {
     std::string data_dir; // HostFacts.data_dir; empty = compile-time /data/data/<package>
     std::string cache_dir, run_dir; // console logs and boot cache; control sockets
     std::string lbx;
-    std::string apk; // the Wi-Fi card's helper runs from it; empty: no Wi-Fi cards
+    // installed app; the Wi-Fi card's helper and AVF VMs with a network run a class in it. Empty: neither works.
+    std::string apk;
     std::function<bool()> shutting_down = [] { return false; };
     std::function<bool()> optimize_sdcard = [] { return true; };
     std::function<bool()> hugepage_auto_reserve = [] { return true; }; // app setting; off leaves the reserve alone

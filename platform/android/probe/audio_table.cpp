@@ -94,7 +94,8 @@ void AudioTable::run() {
         available_ = available && !pending && !stopping_;
         devices_ = available_ ? snapshot["devices"] : Json::Value(Json::arrayValue);
         refreshed_ = std::chrono::steady_clock::now();
-        if (wake_.wait_for(lock, std::chrono::milliseconds(250), [&] { return stopping_; })) return;
+        // Runs for as long as the daemon does, VM or not.
+        if (wake_.wait_for(lock, std::chrono::seconds(1), [&] { return stopping_; })) return;
     }
 }
 }

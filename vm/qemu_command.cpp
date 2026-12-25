@@ -342,6 +342,13 @@ struct Builder {
             add({"-object", "memory-backend-memfd,id=mem0,size=" + decimal(memory_mb) + "M,share=on"});
         if (confidential)
             add({"-object", "arm-confidential-guest,id=prot0,swiotlb-size=" + decimal(std::max<int64_t>(integer(item, "swiotlb_mb", 256), 1)) + "M"});
+        // Gunyah has no flash at address 0, where QEMU starts any -bios image: the guest faults
+        // on its first instruction and only shows a black screen. EDK2 for Gunyah starts as a
+        // -kernel, but then QEMU makes no ACPI tables and the firmware's own ones have no PCI
+        // host, so neither Windows nor Linux finds its disk.
+        if (boot.uefi && *hypervisor == "GUNYAH")
+            throw std::runtime_error("QEMU cannot start UEFI firmware on Gunyah. Use the crosvm backend, "
+                                     "or boot a Linux kernel directly");
         if (boot.uefi) {
             const auto firmware = boot.firmware.empty() ? path_join(root, "/usr/share/droidvm/edk2-qemu.fd") : boot.firmware;
             const auto vars = boot.vars.empty() ? path_join(root, "/usr/share/droidvm/edk2-gunyah.vars.fd") : boot.vars;

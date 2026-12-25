@@ -45,6 +45,8 @@ struct TaskView {
     std::string message;
     std::chrono::steady_clock::time_point created;
     std::optional<std::chrono::steady_clock::time_point> finished;
+    std::chrono::system_clock::time_point created_at; // For people; order and expiry use the times above.
+    std::optional<std::chrono::system_clock::time_point> finished_at;
     std::string request_id; // Public caller-chosen correlation, never a credential.
     // Metadata only: raw results remain in bounded storage and are never copied
     // into event/snapshot summaries. Failed/cancelled work may retain a receipt.

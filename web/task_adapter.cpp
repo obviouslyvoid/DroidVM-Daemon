@@ -31,8 +31,8 @@ Json::Value project(const Json::Value& row) {
     result["unit"] = row["unit"];
     result["completed"] = row["completed"];
     result["total"] = row["total"];
-    result["createdMs"] = row["created_monotonic_ms"];
-    result["finishedMs"] = row["finished_monotonic_ms"];
+    result["createdMs"] = row["created_ms"];
+    result["finishedMs"] = row["finished_ms"];
     result["resultAvailable"] = row["result_available"];
     result["errorCode"] = row["error"].isObject() ? row["error"]["code"] : Json::Value();
     // Results and raw exception messages need operation-specific projections.
